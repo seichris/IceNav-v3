@@ -2,8 +2,8 @@
  * @file lvglFuncs.hpp
  * @author Jordi Gauchía (jgauchia@jgauchia.com)
  * @brief  LVGL custom functions
- * @version 0.2.2
- * @date 2025-05
+ * @version 0.2.6
+ * @date 2026-05
  */
 
 #pragma once
@@ -16,3 +16,5 @@ void objSelect(_lv_obj_t *obj);
 void objUnselect(_lv_obj_t *obj);
 void restartTimerCb(lv_timer_t *timer);
 void showRestartScr();
+void showMsg(const char* symbol, const char* message);
+void closeMsg();

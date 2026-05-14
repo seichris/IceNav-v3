@@ -1,310 +1,808 @@
 /**
  * @file compass.cpp
- * @brief Compass definition and functions
- * @version 0.2.2
- * @date 2025-05
+ * @brief Compass definition and functions - Native ESP-IDF drivers
+ * @version 0.2.6
+ * @date 2026-05
  */
 
 #include "compass.hpp"
-
-static const char* TAG PROGMEM = "Compass";
-
-#ifdef HMC5883L
-DFRobot_QMC5883 comp = DFRobot_QMC5883(&Wire, HMC5883L_ADDRESS);
-#endif
-
-#ifdef QMC5883
-DFRobot_QMC5883 comp = DFRobot_QMC5883(&Wire, QMC5883_ADDRESS);
-#endif
-
-#ifdef IMU_MPU9250
-MPU9250 IMU = MPU9250(Wire, 0x68);
-#endif
+#include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include "esp_timer.h"
 
 /**
- * @brief Compass Class constructor with default values
- *
+ * @brief Get system uptime in milliseconds using ESP-IDF timer.
+ * @return uint32_t Milliseconds since boot.
  */
-Compass::Compass()
-    : declinationAngle(0.22), offX(0.0), offY(0.0),
-      headingSmooth(0.0), headingPrevious(0.0),
-      minX(0.0), maxX(0.0), minY(0.0), maxY(0.0),
-      kalmanFilterEnabled(true),
-      kalmanFilter(0.01, 0.1, 1.0, 0.0)
+static inline uint32_t millis_idf() { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+static const char* TAG = "Compass";
+
+
+// ============================================================================
+// QMC5883L Native Driver Implementation
+// ============================================================================
+
+/**
+ * @brief Constructs QMC5883L driver with default configuration.
+ *
+ * @details Initializes with default I2C address and control register value.
+ */
+QMC5883L_Driver::QMC5883L_Driver() : i2cAddr(QMC5883L_ADDRESS), ctrl1Value(0x01) {}
+
+/**
+ * @brief Reads a single byte from a register.
+ *
+ * @param reg Register address.
+ * @return Register value.
+ */
+uint8_t QMC5883L_Driver::read8(uint8_t reg)
 {
+    return i2c.read8(i2cAddr, reg);
 }
 
 /**
- * @brief Compass Init
+ * @brief Writes a single byte to a register.
  *
+ * @param reg Register address.
+ * @param value Value to write.
+ * @return true if write successful, false on error.
+ */
+bool QMC5883L_Driver::write8(uint8_t reg, uint8_t value)
+{
+    return i2c.write8(i2cAddr, reg, value);
+}
+
+/**
+ * @brief Reads a 16-bit value from two consecutive registers (LSB first).
+ *
+ * @param reg Starting register address.
+ * @return 16-bit signed value.
+ */
+int16_t QMC5883L_Driver::read16(uint8_t reg)
+{
+    uint8_t buffer[2];
+    i2c.readBytes(i2cAddr, reg, buffer, 2);
+    return (int16_t)(buffer[0] | (buffer[1] << 8));
+}
+
+/**
+ * @brief Initializes the QMC5883L magnetometer.
+ *
+ * @details Verifies chip ID, performs soft reset, configures SET/RESET period,
+ *          and sets continuous mode with 10Hz ODR, 2G range, 512 oversampling.
+ *
+ * @param addr I2C address (default 0x0D).
+ * @return true if initialization successful, false otherwise.
+ */
+bool QMC5883L_Driver::begin(uint8_t addr)
+{
+    i2cAddr = addr;
+
+    // Check Chip ID (QMC5883L ID is usually 0xFF)
+    uint8_t chipID = read8(QMC5883L_REG_CHIP_ID);
+    if (chipID != 0xFF)
+    {
+        ESP_LOGE(TAG, "QMC5883L not found at 0x%02X, Chip ID: 0x%02X (expected 0xFF)", addr, chipID);
+        return false;
+    }
+
+    // Soft reset
+    if (!write8(QMC5883L_REG_CTRL2, 0x80))
+    {
+        ESP_LOGE(TAG, "QMC5883L soft reset failed");
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    // Set/Reset period
+    if (!write8(QMC5883L_REG_SET_RST, 0x01))
+    {
+        ESP_LOGE(TAG, "QMC5883L SET/RST config failed");
+        return false;
+    }
+
+    // Control register 1: Continuous mode, 10Hz ODR, 2G range, 512x oversampling
+    // Bits: OSR[7:6]=00(512), RNG[5:4]=00(2G), ODR[3:2]=00(10Hz), MODE[1:0]=01(Continuous)
+    ctrl1Value = 0x01;  // Continuous mode, 10Hz, 2G, 512 OSR
+    if (!write8(QMC5883L_REG_CTRL1, ctrl1Value))
+    {
+        ESP_LOGE(TAG, "QMC5883L CTRL1 config failed");
+        return false;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    return true;
+}
+
+/**
+ * @brief Sets the output data rate.
+ *
+ * @param rate 0=10Hz, 1=50Hz, 2=100Hz, 3=200Hz.
+ * @return true if successful, false on error.
+ */
+bool QMC5883L_Driver::setDataRate(uint8_t rate)
+{
+    ctrl1Value = (ctrl1Value & 0xF3) | ((rate & 0x03) << 2);
+    return write8(QMC5883L_REG_CTRL1, ctrl1Value);
+}
+
+/**
+ * @brief Sets the oversampling rate.
+ *
+ * @param samples 0=512, 1=256, 2=128, 3=64.
+ * @return true if successful, false on error.
+ */
+bool QMC5883L_Driver::setSamples(uint8_t samples)
+{
+    ctrl1Value = (ctrl1Value & 0x3F) | ((samples & 0x03) << 6);
+    return write8(QMC5883L_REG_CTRL1, ctrl1Value);
+}
+
+/**
+ * @brief Reads raw magnetometer data.
+ *
+ * @param x Reference for X-axis raw value.
+ * @param y Reference for Y-axis raw value.
+ * @param z Reference for Z-axis raw value.
+ */
+bool QMC5883L_Driver::readRaw(float &x, float &y, float &z)
+{
+    // 1. Check Data Ready (Bit 0 of Status Register 0x06)
+    uint8_t status = read8(QMC5883L_REG_STATUS);
+    if ((status & 0x01) == 0)
+        return false;
+
+    uint8_t buffer[6];
+    if (i2c.readBytes(i2cAddr, QMC5883L_REG_DATA, buffer, 6) != 6)
+        return false;
+
+    x = (int16_t)(buffer[0] | (buffer[1] << 8));  // LSB first (little-endian)
+    y = (int16_t)(buffer[2] | (buffer[3] << 8));
+    z = (int16_t)(buffer[4] | (buffer[5] << 8));
+    return true;
+}
+
+// ============================================================================
+// HMC5883L Native Driver Implementation
+// ============================================================================
+
+/**
+ * @brief Constructs HMC5883L driver with default configuration.
+ *
+ * @details Initializes with default I2C address and config register value.
+ */
+HMC5883L_Driver::HMC5883L_Driver() : i2cAddr(HMC5883L_ADDRESS), configAValue(0x70) {}
+
+/**
+ * @brief Reads a single byte from a register.
+ *
+ * @param reg Register address.
+ * @return Register value.
+ */
+uint8_t HMC5883L_Driver::read8(uint8_t reg)
+{
+    return i2c.read8(i2cAddr, reg);
+}
+
+/**
+ * @brief Writes a single byte to a register.
+ *
+ * @param reg Register address.
+ * @param value Value to write.
+ */
+void HMC5883L_Driver::write8(uint8_t reg, uint8_t value)
+{
+    i2c.write8(i2cAddr, reg, value);
+}
+
+/**
+ * @brief Reads a 16-bit value from two consecutive registers (MSB first).
+ * @param reg Starting register address.
+ * @return 16-bit signed value.
+ */
+int16_t HMC5883L_Driver::read16(uint8_t reg)
+{
+    uint8_t buffer[2];
+    i2c.readBytes(i2cAddr, reg, buffer, 2);
+    return (int16_t)((buffer[0] << 8) | buffer[1]);
+}
+
+/**
+ * @brief Initializes the HMC5883L magnetometer.
+ *
+ * @details Verifies device identity, configures 8 samples average at 15Hz,
+ *          and sets continuous measurement mode with default gain.
+ *
+ * @param addr I2C address (default 0x1E).
+ * @return true if initialization successful, false otherwise.
+ */
+bool HMC5883L_Driver::begin(uint8_t addr)
+{
+    i2cAddr = addr;
+
+    // Check identification registers (should read 'H', '4', '3')
+    uint8_t idA = read8(HMC5883L_REG_ID_A);
+    if (idA != 'H')
+    {
+        ESP_LOGE(TAG, "HMC5883L not found, ID: 0x%02X", idA);
+        return false;
+    }
+
+    // Config A: 8 samples average, 15Hz, normal measurement
+    // Bits: MA[6:5]=11(8 samples), DO[4:2]=100(15Hz), MS[1:0]=00(normal)
+    configAValue = 0x70;  // 8 samples, 15Hz
+    write8(HMC5883L_REG_CONFIG_A, configAValue);
+
+    // Config B: Gain = 1.3Ga (default)
+    write8(HMC5883L_REG_CONFIG_B, 0x20);
+
+    // Mode: Continuous measurement
+    write8(HMC5883L_REG_MODE, 0x00);
+
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    return true;
+}
+
+/**
+ * @brief Sets the output data rate.
+ *
+ * @param rate 0=0.75Hz, 1=1.5Hz, 2=3Hz, 3=7.5Hz, 4=15Hz, 5=30Hz, 6=75Hz.
+ */
+void HMC5883L_Driver::setDataRate(uint8_t rate)
+{
+    configAValue = (configAValue & 0xE3) | ((rate & 0x07) << 2);
+    write8(HMC5883L_REG_CONFIG_A, configAValue);
+}
+
+/**
+ * @brief Sets the samples average.
+ *
+ * @param samples 0=1, 1=2, 2=4, 3=8.
+ */
+void HMC5883L_Driver::setSamples(uint8_t samples)
+{
+    configAValue = (configAValue & 0x9F) | ((samples & 0x03) << 5);
+    write8(HMC5883L_REG_CONFIG_A, configAValue);
+}
+
+/**
+ * @brief Reads raw magnetometer data.
+ *
+ * @details Note: HMC5883L data order is X, Z, Y (not X, Y, Z).
+ *
+ * @param x Reference for X-axis raw value.
+ * @param y Reference for Y-axis raw value.
+ * @param z Reference for Z-axis raw value.
+ */
+bool HMC5883L_Driver::readRaw(float &x, float &y, float &z)
+{
+    // Check Data Ready (Bit 0 of Status Register 0x09)
+    uint8_t status = read8(HMC5883L_REG_STATUS);
+    if ((status & 0x01) == 0)
+        return false;
+
+    uint8_t buffer[6];
+    if (i2c.readBytes(i2cAddr, HMC5883L_REG_DATA, buffer, 6) != 6)
+        return false;
+
+    // HMC5883L order: X MSB, X LSB, Z MSB, Z LSB, Y MSB, Y LSB (big-endian)
+    x = (int16_t)((buffer[0] << 8) | buffer[1]);
+    z = (int16_t)((buffer[2] << 8) | buffer[3]);
+    y = (int16_t)((buffer[4] << 8) | buffer[5]);
+    return true;
+}
+
+// ============================================================================
+// MPU9250/AK8963 Native Driver Implementation
+// ============================================================================
+
+/**
+ * @brief Constructs MPU9250 driver with default configuration.
+ *
+ * @details Initializes with default I2C addresses for MPU9250 and AK8963.
+ */
+MPU9250_Driver::MPU9250_Driver()
+    : mpuAddr(MPU9250_ADDRESS), akAddr(AK8963_ADDRESS),
+      magX(0), magY(0), magZ(0), asaX(1), asaY(1), asaZ(1) {}
+
+/**
+ * @brief Reads a single byte from a register.
+ * @param addr I2C device address.
+ * @param reg Register address.
+ * @return Register value.
+ */
+uint8_t MPU9250_Driver::read8(uint8_t addr, uint8_t reg)
+{
+    return i2c.read8(addr, reg);
+}
+
+/**
+ * @brief Writes a single byte to a register.
+ *
+ * @param addr I2C device address.
+ * @param reg Register address.
+ * @param value Value to write.
+ */
+void MPU9250_Driver::write8(uint8_t addr, uint8_t reg, uint8_t value)
+{
+    i2c.write8(addr, reg, value);
+}
+
+/**
+ * @brief Reads a 16-bit value from two consecutive registers (LSB first).
+ *
+ * @param addr I2C device address.
+ * @param reg Starting register address.
+ * @return 16-bit signed value.
+ */
+int16_t MPU9250_Driver::read16LE(uint8_t addr, uint8_t reg)
+{
+    uint8_t buffer[2];
+    i2c.readBytes(addr, reg, buffer, 2);
+    return (int16_t)(buffer[0] | (buffer[1] << 8));
+}
+
+/**
+ * @brief Initializes the MPU9250 and AK8963 magnetometer.
+ *
+ * @details Wakes up MPU9250, enables I2C bypass to access AK8963 directly,
+ *          reads sensitivity adjustment values, and configures continuous mode.
+ *
+ * @param addr MPU9250 I2C address (default 0x68).
+ * @return true if initialization successful, false otherwise.
+ */
+bool MPU9250_Driver::begin(uint8_t addr)
+{
+    mpuAddr = addr;
+
+    // Check MPU9250 WHO_AM_I
+    uint8_t whoAmI = read8(mpuAddr, MPU9250_REG_WHO_AM_I);
+    if (whoAmI != 0x71 && whoAmI != 0x73)
+    {
+        ESP_LOGE(TAG, "MPU9250 not found, WHO_AM_I: 0x%02X", whoAmI);
+        return false;
+    }
+
+    // Wake up MPU9250
+    write8(mpuAddr, MPU9250_REG_PWR_MGMT1, 0x00);
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    // Enable I2C bypass to access AK8963 directly
+    write8(mpuAddr, MPU9250_REG_INT_PIN, 0x02);
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    // Check AK8963 WHO_AM_I
+    uint8_t akId = read8(akAddr, AK8963_REG_WIA);
+    if (akId != 0x48)
+    {
+        ESP_LOGE(TAG, "AK8963 not found, WIA: 0x%02X", akId);
+        return false;
+    }
+
+    // Power down AK8963 before changing mode
+    write8(akAddr, AK8963_REG_CNTL1, 0x00);
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    // Enter Fuse ROM access mode to read sensitivity adjustment values
+    write8(akAddr, AK8963_REG_CNTL1, 0x0F);
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    // Read sensitivity adjustment values
+    uint8_t rawAsaX = read8(akAddr, AK8963_REG_ASAX);
+    uint8_t rawAsaY = read8(akAddr, AK8963_REG_ASAX + 1);
+    uint8_t rawAsaZ = read8(akAddr, AK8963_REG_ASAX + 2);
+
+    // Calculate adjustment factors: Hadj = H * ((ASA - 128) * 0.5 / 128 + 1)
+    asaX = ((rawAsaX - 128) * 0.5f / 128.0f) + 1.0f;
+    asaY = ((rawAsaY - 128) * 0.5f / 128.0f) + 1.0f;
+    asaZ = ((rawAsaZ - 128) * 0.5f / 128.0f) + 1.0f;
+
+    // Power down again
+    write8(akAddr, AK8963_REG_CNTL1, 0x00);
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    // Set continuous measurement mode 2 (100Hz) with 16-bit resolution
+    write8(akAddr, AK8963_REG_CNTL1, 0x16);
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    return true;
+}
+
+/**
+ * @brief Reads magnetometer data from AK8963.
+ *
+ * @details Checks data ready status and reads 6 bytes of magnetometer data.
+ *          Applies sensitivity adjustment to raw values.
+ */
+void MPU9250_Driver::readSensor()
+{
+    // Check if data is ready
+    uint8_t st1 = read8(akAddr, AK8963_REG_ST1);
+    if (!(st1 & 0x01))
+        return;
+
+    // Read magnetometer data (6 bytes) + ST2 to complete read cycle
+    uint8_t buffer[7];
+    i2c.readBytes(akAddr, AK8963_REG_DATA, buffer, 7);
+
+    int16_t rawX = buffer[0] | (buffer[1] << 8);
+    int16_t rawY = buffer[2] | (buffer[3] << 8);
+    int16_t rawZ = buffer[4] | (buffer[5] << 8);
+    // buffer[6] is ST2 register (required to complete read)
+
+    // Apply sensitivity adjustment and convert to microtesla
+    // AK8963 scale: 4912 uT for 16-bit mode (32760 counts)
+    const float scale = 4912.0f / 32760.0f;
+    magX = rawX * asaX * scale;
+    magY = rawY * asaY * scale;
+    magZ = rawZ * asaZ * scale;
+}
+
+/**
+ * @brief Gets X-axis magnetic field in microtesla.
+ *
+ * @return Magnetic field in microtesla (uT).
+ */
+float MPU9250_Driver::getMagX_uT() { return magX; }
+
+/**
+ * @brief Gets Y-axis magnetic field in microtesla.
+ *
+ * @return Magnetic field in microtesla (uT).
+ */
+float MPU9250_Driver::getMagY_uT() { return magY; }
+
+/**
+ * @brief Gets Z-axis magnetic field in microtesla.
+ *
+ * @return Magnetic field in microtesla (uT).
+ */
+float MPU9250_Driver::getMagZ_uT() { return magZ; }
+
+// ============================================================================
+// Global Compass Instances
+// ============================================================================
+
+#ifdef HMC5883L
+    HMC5883L_Driver comp = HMC5883L_Driver();
+#endif
+
+#ifdef QMC5883
+    QMC5883L_Driver comp = QMC5883L_Driver();
+#endif
+
+#ifdef IMU_MPU9250
+    MPU9250_Driver IMU = MPU9250_Driver();
+#endif
+
+/**
+ * @brief Compass class constructor with default filter and calibration values.
+ */
+Compass::Compass()
+        : declinationAngle(0.22f), offX(0.0f), offY(0.0f),
+        headingSmooth(0.0f), headingPrevious(0.0f),
+        minX(0.0f), maxX(0.0f), minY(0.0f), maxY(0.0f),
+        kalmanFilterEnabled(true),
+        kalmanFilter(0.01f, 0.1f, 1.0f, 0.0f)
+{
+    previousDegrees = 0;
+}
+
+/**
+ * @brief Initializes the compass/magnetometer sensor hardware and configuration.
  */
 void Compass::init()
 {
 #ifdef HMC5883L
-  if (!comp.begin())
-    comp.begin();
-  comp.setDataRate(HMC5883L_DATARATE_15HZ);
-  comp.setSamples(HMC5883L_SAMPLES_1);
+    if (!comp.begin())
+    {
+        ESP_LOGE(TAG, "HMC5883L initialization failed");
+        return;
+    }
+    comp.setDataRate(6);    // 75Hz
+    comp.setSamples(0);     // 1 sample
+    ESP_LOGI(TAG, "HMC5883L init OK");
 #endif
 
 #ifdef QMC5883
-  if (!comp.begin())
-    comp.begin();
-  comp.setDataRate(QMC5883_DATARATE_10HZ);
-  comp.setSamples(QMC5883_SAMPLES_1);
+    if (!comp.begin())
+    {
+        ESP_LOGE(TAG, "QMC5883L initialization failed");
+        return;
+    }
+    comp.setDataRate(3);    // 200Hz
+    comp.setSamples(2);     // 128 oversampling
+    ESP_LOGI(TAG, "QMC5883L init OK");
 #endif
 
 #ifdef IMU_MPU9250
-  int status = IMU.begin();
-  if (status < 0)
-  {
-    ESP_LOGE(TAG, "IMU initialization unsuccessful");
-    ESP_LOGE(TAG, "Check IMU wiring or try cycling power");
-    ESP_LOGE(TAG, "Status: %i", status);
-  }
+    if (!IMU.begin())
+    {
+        ESP_LOGE(TAG, "MPU9250/AK8963 initialization failed");
+        ESP_LOGE(TAG, "Check IMU wiring or try cycling power");
+        return;
+    }
+    ESP_LOGI(TAG, "MPU9250/AK8963 init OK");
 #endif
 }
 
 /**
- * @brief Configure ADC Channel for battery reading
+ * @brief Reads raw X, Y, Z magnetometer data from the compass sensor.
  *
- * @param x 
- * @param y 
- * @param z 
+ * @param x Reference variable for X-axis.
+ * @param y Reference variable for Y-axis.
+ * @param z Reference variable for Z-axis.
  */
-void Compass::read(float &x, float &y, float &z)
+bool Compass::read(float &x, float &y, float &z)
 {
+    bool newData = false;
+
 #ifdef HMC5883L
-  sVector_t mag = comp.readRaw();
-  y = mag.YAxis;
-  x = mag.XAxis;
-  z = mag.ZAxis;
+    newData = comp.readRaw(x, y, z);
 #endif
 
 #ifdef QMC5883
-  sVector_t mag = comp.readRaw();
-  y = mag.YAxis;
-  x = mag.XAxis;
-  z = mag.ZAxis;
+    newData = comp.readRaw(x, y, z);
 #endif
 
 #ifdef IMU_MPU9250
-  IMU.readSensor();
-  x = IMU.getMagX_uT();
-  y = IMU.getMagY_uT();
-  z = IMU.getMagZ_uT();
+    IMU.readSensor();
+    x = IMU.getMagX_uT();
+    y = IMU.getMagY_uT();
+    z = IMU.getMagZ_uT();
+    newData = true;
 #endif
 
 #ifdef ICENAV_BOARD
-  y = y * -1;
+    if (newData)
+        y = y * -1;
 #endif
+
+    return newData;
 }
 
 /**
- * @brief Get compass heading
+ * @brief Calculates the heading (in degrees) from the magnetometer data.
  *
- * @return compass heading
+ * @details Applies calibration offsets and applies a Kalman filter if enabled.
+ *
+ * @return Heading in degrees.
  */
 int Compass::getHeading()
 {
-  float y = 0.0;
-  float x = 0.0;
-  float z = 0.0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
 
-  read(x, y, z);
+    if (!read(x, y, z))
+    {
+        int headingDeg = static_cast<int>(headingSmooth * (180.0f / M_PI));
+        if (headingDeg < 0)
+            headingDeg += 360;
+        if (headingDeg >= 360)
+            headingDeg -= 360;
+        return headingDeg;
+    }
 
-  float headingNoFilter = atan2(y - offY, x - offX);
-  headingNoFilter += declinationAngle;
+    float hx = x - offX;
+    float hy = y - offY;
 
-  headingNoFilter = wrapToPi(headingNoFilter);
+    float heading = atan2f(hy, hx);
+    heading += declinationAngle;
+    heading = wrapToPi(heading);
 
-  if (kalmanFilterEnabled)
-  {
-    headingNoFilter = unwrapFromPi(headingNoFilter, headingPrevious);
-    headingSmooth = kalmanFilter.update(headingNoFilter);
-  }
-  else
-    headingSmooth = headingNoFilter;
+    if (kalmanFilterEnabled)
+    {
+        heading = unwrapFromPi(heading, headingPrevious);
+        headingSmooth = kalmanFilter.update(heading);
+    }
+    else
+        headingSmooth = heading;
 
-    headingPrevious = headingNoFilter;
+    headingPrevious = heading;
 
-  float headingDegrees = (int)(headingSmooth * 180 / M_PI);
+    int headingDeg = static_cast<int>(headingSmooth * (180.0f / M_PI));
+    if (headingDeg < 0)
+        headingDeg += 360;
 
-  if (headingDegrees < 0)
-    headingDegrees += 360;
-
-  return static_cast<int>(headingDegrees);
+    return headingDeg;
 }
 
 /**
- * @brief Check compass heading is update
+ * @brief Checks if the compass heading has been updated since the last reading.
  *
- * @return true/flase
+ * @details Compares the current heading with the previous value to detect changes.
+ *
+ * @return true if updated, false otherwise.
  */
 bool Compass::isUpdated()
 {
-  int currentDegrees = getHeading();
-  if (currentDegrees != previousDegrees)
-  {
-    previousDegrees = currentDegrees;
-    return true;
-  }
-  return false;
+    int currentDegrees = getHeading();
+    if (currentDegrees != previousDegrees)
+    {
+        previousDegrees = currentDegrees;
+        return true;
+    }
+    return false;
 }
 
 /**
- * @brief Compass calibration
+ * @brief Performs compass calibration routine.
  *
+ * @details Guides the user through a calibration process using the screen and touch input.
+ * 			Saves the calculated X and Y offsets to persistent configuration.
  */
 void Compass::calibrate()
 {
-  bool cal = 1;
-  float y = 0.0;
-  float x = 0.0;
-  float z = 0.0;
-  uint16_t touchX, touchY;
+    bool cal = 1;
+    float y = 0.0f;
+    float x = 0.0f;
+    float z = 0.0f;
+    uint16_t touchX, touchY;
 
-  static const lgfx::v1::GFXfont *fontSmall;
-  static const lgfx::v1::GFXfont *fontLarge;
+    TFT_eSprite compassCalSprite = TFT_eSprite(&tft);
 
-#ifdef LARGE_SCREEN
-  fontSmall = &fonts::DejaVu18;
-  fontLarge = &fonts::DejaVu40;
-  static const float scale = 1.0f;
-#else
-  fontSmall = &fonts::DejaVu12;
-  fontLarge = &fonts::DejaVu24;
-  static const float scale = 0.75f;
-#endif
+    static const lgfx::v1::GFXfont *fontSmall;
+    static const lgfx::v1::GFXfont *fontLarge;
 
-  tft.drawCenterString("ROTATE THE DEVICE", tft.width() >> 1, 10 * scale, fontSmall);
-  tft.drawPngFile(PSTR("/spiffs/turn.png"), (tft.width() / 2) - 50, 60 * scale);
-  tft.drawCenterString("TOUCH TO START", tft.width() >> 1, 200 * scale, fontSmall);
-  tft.drawCenterString("COMPASS CALIBRATION", tft.width() >> 1, 230 * scale, fontSmall);
+    #ifdef LARGE_SCREEN
+        fontSmall = &fonts::DejaVu18;
+        fontLarge = &fonts::DejaVu40;
+        static const float scale = 1.0f;
+    #else
+        fontSmall = &fonts::DejaVu12;
+        fontLarge = &fonts::DejaVu24;
+        static const float scale = 0.75f;
+    #endif
 
-  while (!tft.getTouch(&touchX, &touchY))
-  {
-  };
-  delay(1000);
+    compassCalSprite.createSprite(tft.width(), tft.height());
+    compassCalSprite.fillScreen(TFT_BLACK);
 
-  unsigned long calTimeWas = millis();
+    compassCalSprite.drawCenterString("ROTATE THE DEVICE", tft.width() >> 1, 10 * scale, fontSmall);
+    compassCalSprite.drawPngFile(PSTR("/spiffs/turn.png"), (tft.width() / 2) - 50, 60 * scale);
+    compassCalSprite.drawCenterString("TOUCH TO START", tft.width() >> 1, 200 * scale, fontSmall);
+    compassCalSprite.drawCenterString("COMPASS CALIBRATION", tft.width() >> 1, 230 * scale, fontSmall);
+    compassCalSprite.pushSprite(0,0);
 
-  read(x, y, z);
+    while (!tft.getTouch(&touchX, &touchY))
+    {
+    };
+    vTaskDelay(pdMS_TO_TICKS(1000));
 
-  maxX = minX = x;
-  maxY = minY = y;
+    unsigned long calTimeWas = millis_idf();
 
-  while (cal)
-  {
     read(x, y, z);
 
-    if (x > maxX)
-      maxX = x;
-    if (x < minX)
-      minX = x;
-    if (y > maxY)
-      maxY = y;
-    if (y < minY)
-      minY = y;
+    maxX = minX = x;
+    maxY = minY = y;
 
-    int secmillis = millis() - calTimeWas;
-    int secs = (int)((COMPASS_CAL_TIME - secmillis + 1000) / 1000);
-    tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    tft.setTextSize(3);
-    tft.setTextPadding(tft.textWidth("88"));
-    tft.drawNumber((COMPASS_CAL_TIME - secmillis) / 1000, (tft.width() >> 1), 280 * scale);
-
-    if (secs == 0)
+    while (cal)
     {
-      offX = (maxX + minX) / 2;
-      offY = (maxY + minY) / 2;
-      cal = 0;
+        read(x, y, z);
+
+        if (x > maxX)
+            maxX = x;
+        if (x < minX)
+            minX = x;
+        if (y > maxY)
+            maxY = y;
+        if (y < minY)
+            minY = y;
+
+        int secmillis = millis_idf() - calTimeWas;
+        int secs = (int)((COMPASS_CAL_TIME - secmillis + 1000) / 1000);
+        compassCalSprite.setTextColor(TFT_WHITE, TFT_BLACK);
+        compassCalSprite.setTextSize(3);
+        compassCalSprite.setTextPadding(100);
+
+        char timeString[3] = "";
+        memset(&timeString[0], 0, sizeof(timeString));
+        sprintf(timeString, "%i", (COMPASS_CAL_TIME - secmillis) / 1000);
+        compassCalSprite.drawString(timeString, (tft.width() >> 1), 280 * scale);
+
+        memset(&timeString[0], 0, sizeof(timeString));
+
+        compassCalSprite.pushSprite(0,0);
+
+        if (secs == 0)
+        {
+            offX = (maxX + minX) / 2;
+            offY = (maxY + minY) / 2;
+            cal = 0;
+        }
     }
-  }
 
-  tft.setTextSize(1);
-  tft.drawCenterString("DONE!", tft.width() >> 1, 340 * scale, fontLarge);
-  tft.drawCenterString("TOUCH TO CONTINUE.", tft.width() >> 1, 380 * scale, fontSmall);
+    compassCalSprite.setTextSize(1);
+    compassCalSprite.drawCenterString("DONE!", tft.width() >> 1, 340 * scale, fontLarge);
+    compassCalSprite.drawCenterString("TOUCH TO CONTINUE.", tft.width() >> 1, 380 * scale, fontSmall);
 
-  while (!tft.getTouch(&touchX, &touchY))
-  {
-  };
+    compassCalSprite.pushSprite(0,0);
 
-  cfg.saveFloat(PKEYS::KCOMP_OFFSET_X, offX);
-  cfg.saveFloat(PKEYS::KCOMP_OFFSET_Y, offY);
+    while (!tft.getTouch(&touchX, &touchY))
+    {
+    };
+
+    compassCalSprite.deleteSprite();
+
+    cfg.saveFloat(PKEYS::KCOMP_OFFSET_X, offX);
+    cfg.saveFloat(PKEYS::KCOMP_OFFSET_Y, offY);
 }
 
 /**
- * @brief Set compass declination angle
- * 
- * @param angle -> Declination angle
+ * @brief Sets the magnetic declination angle for heading correction.
+ *
+ * @param angle Declination angle in radians.
  */
 void Compass::setDeclinationAngle(float angle)
 {
-  declinationAngle = angle;
+    declinationAngle = angle;
 }
 
 /**
- * @brief Set compass calibration offsets
- * 
- * @param offsetX
- * @param offsetY
+ * @brief Sets the calibration offsets for the X and Y axes.
+ *
+ * @param offsetX X-axis offset.
+ * @param offsetY Y-axis offset.
  */
 void Compass::setOffsets(float offsetX, float offsetY)
 {
-  offX = offsetX;
-  offY = offsetY;
+    offX = offsetX;
+    offY = offsetY;
 }
 
 /**
- * @brief Enable compass Kalman filter
- * 
- * @param enable -> true/false
+ * @brief Enables or disables the Kalman filter for compass heading smoothing.
+ *
+ * @param enabled True to enable, false to disable.
  */
 void Compass::enableKalmanFilter(bool enabled)
 {
-  kalmanFilterEnabled = enabled;
+    kalmanFilterEnabled = enabled;
 }
 
 /**
- * @brief Set Kalman filter constants
- * 
- * @param processNoise -> 0-1
- * @param measureNoise -> 0-1
+ * @brief Sets the Kalman filter process and measurement noise constants.
+ *
+ * @param processNoise Process noise covariance (0-1).
+ * @param measureNoise Measurement noise covariance (0-1).
  */
 void Compass::setKalmanFilterConst(float processNoise, float measureNoise)
 {
-  kalmanFilter.setConstants(processNoise, measureNoise);
+    kalmanFilter.setConstants(processNoise, measureNoise);
 }
 
 /**
- * @brief Helper function to wrap angle to -pi to pi
- * 
- * @param angle
- * @return wrap angle
+ * @brief Wraps an angle to the range [-pi, pi].
+ *
+ * @param angle Angle in radians.
+ * @return Wrapped angle in radians.
  */
 float Compass::wrapToPi(float angle)
 {
-  while (angle < -M_PI)
-    angle += 2 * M_PI;
-  while (angle > M_PI)
-    angle -= 2 * M_PI;
-  return angle;
+    while (angle < -M_PI)
+        angle += 2 * M_PI;
+    while (angle > M_PI)
+        angle -= 2 * M_PI;
+    return angle;
 }
 
 /**
- * @brief Helper function to unwrap angle to -pi to pi
- * 
- * @param angle
- * @param previousAngle
- * @return unrap angle
+ * @brief Unwraps an angle to avoid discontinuity across the [-pi, pi] boundary.
+ *
+ * @param angle Current angle in radians.
+ * @param previousAngle Previous angle in radians.
+ * @return Unwrapped angle in radians.
  */
 float Compass::unwrapFromPi(float angle, float previousAngle)
 {
-  float delta = angle - previousAngle;
-  if (delta > M_PI)
-    angle -= 2 * M_PI;
-  else if (delta < -M_PI)
-    angle += 2 * M_PI;
-  return angle;
+    float delta = angle - previousAngle;
+    if (delta > M_PI)
+        angle -= 2 * M_PI;
+    else if (delta < -M_PI)
+        angle += 2 * M_PI;
+    return angle;
 }

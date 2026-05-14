@@ -2,11 +2,12 @@
  * @file storage.cpp
  * @author Jordi Gauchía (jgauchia@jgauchia.com)
  * @brief  Storage definition and functions
- * @version 0.2.2
- * @date 2025-05
+ * @version 0.2.6
+ * @date 2026-05
  */
 
 #include "storage.hpp"
+#include "../../include/hal.hpp"
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
@@ -15,275 +16,315 @@
 #include <sstream>
 #include <iomanip>
 
-#define SD_OCR_SDHC_CAP (1<<30)
-
-extern const uint8_t SD_CS;
-extern const uint8_t SD_MISO;
-extern const uint8_t SD_MOSI;
-extern const uint8_t SD_CLK;
+#define SD_OCR_SDHC_CAP (1 << 30) /**< SD card SDHC capacity flag */
 
 static const char *TAG = "Storage";
 
+// Global Storage instance
+Storage storage;
+
+/**
+ * @brief Formats a byte size as a human-readable string with appropriate units.
+ *
+ * @details Converts a size in bytes to a string with units (B, KB, MB, GB, TB), using
+ * 			two decimal places of precision.
+ *
+ * @param size Size in bytes
+ * @return std::string Human-readable string (e.g. "12.34 MB")
+ */
 namespace 
 {
-  std::string formatSize(uint64_t size)
-  {
-    static const char *suffixes[] = {"B","KB","MB","GB","TB"};
-    int order = 0;
-    double formatted_size = static_cast<double>(size);
-    while (formatted_size >= 1024 && order < sizeof(suffixes) / sizeof(suffixes[0]) - 1)
-    {
-      order++;
-      formatted_size /= 1024;
-    }
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(2) << formatted_size << " " << suffixes[order];
-    return oss.str();
-  }
+	std::string formatSize(uint64_t size)
+	{
+		static const char *suffixes[] = {"B","KB","MB","GB","TB"};
+		int order = 0;
+		double formatted_size = static_cast<double>(size);
+		while (formatted_size >= 1024 && order < sizeof(suffixes) / sizeof(suffixes[0]) - 1)
+		{
+			order++;
+			formatted_size /= 1024;
+		}
+		std::ostringstream oss;
+		oss << std::fixed << std::setprecision(2) << formatted_size << " " << suffixes[order];
+		return oss.str();
+	}
 }
 
 /**
  * @brief Storage Class constructor
  */
-Storage::Storage() : isSdLoaded(false), card(nullptr) {}
-
-/**
- * @brief SD Card init with DMA using ESP-IDF
- */
-esp_err_t Storage::initSD()
+Storage::Storage() : isSdLoaded(false), card(nullptr), dmaBuffer(nullptr), readMutex(nullptr) 
 {
-#ifndef SPI_SHARED
-
-  esp_err_t ret;
-
-  sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-  #ifdef TDECK_ESP32S3
-    host.slot = SPI2_HOST;
-  #endif
-  #ifdef ICENAV_BOARD
-    host.slot = SPI2_HOST;
-  #endif
-  #ifdef ESP32S3_N16R8
-    host.slot = SPI2_HOST;
-  #endif
-  #ifdef ESP32_N16R4
-    host.slot = HSPI_HOST;
-    host.command_timeout_ms = 1000;
-  #endif
-
-  sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
-  slot_config.gpio_cs = (gpio_num_t)SD_CS;
-  slot_config.host_id = (spi_host_device_t)host.slot;
-
-  // SPI bus configuration
-  spi_bus_config_t bus_cfg = {
-      .mosi_io_num = (gpio_num_t)SD_MOSI,
-      .miso_io_num = (gpio_num_t)SD_MISO,
-      .sclk_io_num = (gpio_num_t)SD_CLK,
-      .quadwp_io_num = -1,
-      .quadhd_io_num = -1,
-      .max_transfer_sz = 4096, // Set transfer size to 4096 bytes (multiple of 512)
-      .flags = 0,
-      .intr_flags = 0};
-
-  // Adjust the SPI speed (frequency)
-  host.max_freq_khz = 20000;
-
-  // Initialize the SPI bus
-  ret = spi_bus_initialize((spi_host_device_t)host.slot, &bus_cfg, SPI_DMA_CH_AUTO);
-  if (ret != ESP_OK)
-  {
-    ESP_LOGE(TAG, "Failed to initialize SPI bus.");
-    return ret;
-  }
-
-
-  ESP_LOGI(TAG, "Initializing SD card");
-
-  esp_vfs_fat_mount_config_t mount_config = {
-      .format_if_mount_failed = false,
-      .max_files = 5,
-      .allocation_unit_size = 8 * 1024};
-
-  ret = esp_vfs_fat_sdspi_mount("/sdcard", &host, &slot_config, &mount_config, &card);
-  if (ret != ESP_OK)
-  {
-    if (ret == ESP_FAIL)
-    {
-      ESP_LOGE(TAG, "Failed to mount filesystem. "
-                    "If you want the card to be formatted, set format_if_mount_failed = true.");
-    }
-    else
-    {
-      ESP_LOGE(TAG, "Failed to initialize the card (%s). "
-                    "Make sure SD card lines have pull-up resistors in place.",
-                      esp_err_to_name(ret));
-    }
-    return ret;
-  }
-  else
-  {
-    ESP_LOGI(TAG, "SD card initialized successfully");
-    sdmmc_card_print_info(stdout, card);
-    isSdLoaded = true;
-
-    return ESP_OK;
-  }
-#else
-    pinMode(SD_CS, OUTPUT);
-    digitalWrite(SD_CS, LOW);
-
-    SPI.begin(SD_CLK, SD_MISO, SD_MOSI);
-    
-    if (!SD.begin(SD_CS, SPI, 20000000, "/sdcard")) 
-    {
-        ESP_LOGE(TAG,"SD Card Mount Failed");
-        isSdLoaded = false;
-        return ESP_FAIL;
-    } 
-    else 
-    {
-        ESP_LOGI(TAG,"SD Card Mounted");
-        isSdLoaded = true;
-        return ESP_OK;
-    }
-#endif
 }
 
 /**
- * @brief SPIFFS initialization
+ * @brief Initialize the SD card
  *
- * @return esp_err_t Error code for SPIFFS setup
+ * @details Sets up the SPI bus and mounts the FAT filesystem using ESP-IDF VFS.
+ *          Optimized for ESP32-S3 with 64-byte aligned DMA buffers and automatic
+ *          sector size detection.
+ *
+ * @return esp_err_t result code (ESP_OK on success)
+ */
+esp_err_t Storage::initSD()
+{
+	if (!dmaBuffer)
+		dmaBuffer = (uint8_t *)heap_caps_aligned_alloc(64, DMA_BUF_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+	if (!dmaBuffer)
+	{
+		ESP_LOGE(TAG, "Failed to allocate DMA buffer");
+		return ESP_ERR_NO_MEM;
+	}
+
+	if (!readMutex)
+		readMutex = xSemaphoreCreateMutex();
+	if (!readMutex)
+	{
+		ESP_LOGE(TAG, "Failed to create read mutex");
+		return ESP_ERR_NO_MEM;
+	}
+
+	#ifndef SPI_SHARED
+		esp_err_t ret;
+
+		sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+		host.slot = SPI2_HOST;
+
+		sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
+		slot_config.gpio_cs = (gpio_num_t)SD_CS;
+		slot_config.host_id = (spi_host_device_t)host.slot;
+
+		spi_bus_config_t bus_cfg = {
+			.mosi_io_num = (gpio_num_t)SD_MOSI,
+			.miso_io_num = (gpio_num_t)SD_MISO,
+			.sclk_io_num = (gpio_num_t)SD_CLK,
+			.quadwp_io_num = -1,
+			.quadhd_io_num = -1,
+			.max_transfer_sz = DMA_BUF_SIZE,
+			.flags = SPICOMMON_BUSFLAG_MASTER,
+			.intr_flags = 0
+		};
+
+		host.max_freq_khz = 20000;
+
+		ret = spi_bus_initialize((spi_host_device_t)host.slot, &bus_cfg, SPI_DMA_CH_AUTO);
+		if (ret != ESP_OK)
+		{
+			ESP_LOGE(TAG, "Failed to initialize SPI bus.");
+			return ret;
+		}
+
+		ESP_LOGI(TAG, "Initializing SD card");
+
+		esp_vfs_fat_mount_config_t mount_config = {
+			.format_if_mount_failed = false,
+			.max_files = 20,
+			.allocation_unit_size = 0 
+		};
+
+		ret = esp_vfs_fat_sdspi_mount("/sdcard", &host, &slot_config, &mount_config, &card);
+		if (ret != ESP_OK)
+		{
+			if (ret == ESP_FAIL)
+				ESP_LOGE(TAG, "Failed to mount filesystem.");
+			else
+				ESP_LOGE(TAG, "Failed to initialize the card (%s).", esp_err_to_name(ret));
+			spi_bus_free((spi_host_device_t)host.slot);
+			return ret;
+		}
+		else
+		{
+			ESP_LOGI(TAG, "SD card initialized successfully");
+			sdmmc_card_print_info(stdout, card);
+			isSdLoaded = true;
+			return ESP_OK;
+		}
+	#else
+		pinMode(SD_CS, OUTPUT);
+		digitalWrite(SD_CS, LOW);
+
+		SPI.begin(SD_CLK, SD_MISO, SD_MOSI);
+		
+		if (!SD.begin(SD_CS, SPI, 20000000, "/sdcard")) 
+		{
+			ESP_LOGE(TAG,"SD Card Mount Failed");
+			isSdLoaded = false;
+			return ESP_FAIL;
+		} 
+		else 
+		{
+			ESP_LOGI(TAG,"SD Card Mounted");
+			isSdLoaded = true;
+			return ESP_OK;
+		}
+	#endif
+}
+
+/**
+ * @brief Deinitialize SD card
+ *
+ * @details Unmounts SD card and frees SPI bus if not using SPI_SHARED
+ */
+void Storage::deinitSD()
+{
+	if (!isSdLoaded)
+		return;
+
+	#ifndef SPI_SHARED
+		if (card != nullptr)
+			esp_vfs_fat_sdcard_unmount("/sdcard", card);
+	#else
+		SD.end();
+	#endif
+	
+	isSdLoaded = false;
+}
+
+/**
+ * @brief Initialize SPIFFS filesystem
+ *
+ * @return esp_err_t result code
  */
 esp_err_t Storage::initSPIFFS()
 {
-  ESP_LOGI(TAG, "Initializing SPIFFS");
+	ESP_LOGI(TAG, "Initializing SPIFFS");
 
-  esp_vfs_spiffs_conf_t conf =
-      {
-        .base_path = "/spiffs",
-        .partition_label = NULL,
-        .max_files = 5,
-        .format_if_mount_failed = false};
+	esp_vfs_spiffs_conf_t conf =
+	{
+		.base_path = "/spiffs",
+		.partition_label = NULL,
+		.max_files = 5,
+		.format_if_mount_failed = false
+	};
 
-  esp_err_t ret = esp_vfs_spiffs_register(&conf);
+	esp_err_t ret = esp_vfs_spiffs_register(&conf);
 
-  if (ret != ESP_OK)
-  {
-    if (ret == ESP_FAIL)
-      ESP_LOGE(TAG, "Failed to mount or format filesystem");
-    else if (ret == ESP_ERR_NOT_FOUND)
-      ESP_LOGE(TAG, "Failed to find SPIFFS partition");
-    else
-      ESP_LOGE(TAG, "Failed to initialize SPIFFS (%s)", esp_err_to_name(ret));
-    return ESP_FAIL;
-  }
+	if (ret != ESP_OK)
+	{
+		if (ret == ESP_FAIL)
+			ESP_LOGE(TAG, "Failed to mount or format filesystem");
+		else if (ret == ESP_ERR_NOT_FOUND)
+			ESP_LOGE(TAG, "Failed to find SPIFFS partition");
+		else
+			ESP_LOGE(TAG, "Failed to initialize SPIFFS (%s)", esp_err_to_name(ret));
+		return ESP_FAIL;
+	}
 
-  size_t total = 0, used = 0;
-  ret = esp_spiffs_info(NULL, &total, &used);
-  if (ret != ESP_OK)
-    ESP_LOGE(TAG, "Failed to get SPIFFS partition information (%s)", esp_err_to_name(ret));
-  else
-    ESP_LOGI(TAG, "Partition size: total: %d used: %d", total, used);
+	size_t total = 0;
+	size_t used = 0;
+	ret = esp_spiffs_info(NULL, &total, &used);
+	if (ret != ESP_OK)
+		ESP_LOGE(TAG, "Failed to get SPIFFS partition information (%s)", esp_err_to_name(ret));
+	else
+		ESP_LOGI(TAG, "Partition size: total: %d used: %d", total, used);
 
-  return ESP_OK;
+	return ESP_OK;
 }
 
 /**
  * @brief Get SD card information
  *
- * @return SDCardInfo structure containing SD card information
+ * @return SDCardInfo structure containing SD card details
  */
 SDCardInfo Storage::getSDCardInfo()
 {
-  SDCardInfo info;
+	SDCardInfo info;
 
-  #ifndef SPI_SHARED
-    if (card != nullptr)
-    {
-      info.name = std::string(reinterpret_cast<const char*>(card->cid.name));
-      info.capacity = formatSize((uint64_t)(card->csd.capacity) * card->csd.sector_size);
-      info.sector_size = card->csd.sector_size;
-      info.read_block_len = card->csd.read_block_len;
-      info.card_type = (card->ocr && SD_OCR_SDHC_CAP) ? "SDHC/SDXC" : "SDSC";
+	#ifndef SPI_SHARED
+		if (card != nullptr)
+		{
+			info.name = std::string(reinterpret_cast<const char*>(card->cid.name));
+			info.capacity = formatSize((uint64_t)(card->csd.capacity) * card->csd.sector_size);
+			info.sector_size = card->csd.sector_size;
+			info.read_block_len = card->csd.read_block_len;
+			info.card_type = (card->ocr && SD_OCR_SDHC_CAP) ? "SDHC/SDXC" : "SDSC";
 
-      FATFS *fs;
-      DWORD fre_clust, fre_sect, tot_sect;
+			FATFS *fs;
+			DWORD fre_clust;
+			DWORD tot_sect;
 
-      if (f_getfree("0:",&fre_clust, &fs) == FR_OK)
-      {
-        tot_sect = (fs->n_fatent - 2) * fs->csize;
-        fre_sect = fre_clust * fs->csize;
+			if (f_getfree("0:", &fre_clust, &fs) == FR_OK)
+			{
+				tot_sect = (fs->n_fatent - 2) * fs->csize;
+				uint64_t total_space_bytes = (uint64_t)tot_sect * 512;
+				uint64_t free_space_bytes = (uint64_t)(fre_clust * fs->csize) * 512;
+				uint64_t used_space_bytes = total_space_bytes - free_space_bytes;
 
-        uint64_t total_space_bytes = tot_sect / 2 ;
-        uint64_t free_space_bytes = fre_sect / 2 ;
-        uint64_t used_space_bytes = total_space_bytes - free_space_bytes;
+				info.total_space = formatSize(total_space_bytes);
+				info.free_space = formatSize(free_space_bytes);
+				info.used_space = formatSize(used_space_bytes);
+			}
+			else
+			{
+				ESP_LOGE(TAG, "Failed to get filesystem info");
+				info.total_space = "0 B";
+				info.free_space = "0 B";
+				info.used_space = "0 B";
+			}
+		}
+		else
+			ESP_LOGE(TAG, "SD Card not initialized");
+	#else
+		uint8_t cardType = SD.cardType();
+		if (cardType == CARD_MMC)
+			info.card_type = "MMC";
+		else if (cardType == CARD_SD)
+			info.card_type = "SDSC";
+		else if (cardType == CARD_SDHC)
+			info.card_type = "SDHC";
+		else
+			info.card_type = "UNKNOWN";
 
-        info.total_space = formatSize(total_space_bytes);
-        info.free_space = formatSize(free_space_bytes);
-        info.used_space = formatSize(used_space_bytes);
-      }
-      else
-      {
-        ESP_LOGE(TAG, "Failed to get filesystem info");
-        info.total_space = "0 B";
-        info.free_space = "0 B";
-        info.used_space = "0 B";
-      }
-    }
-    else
-      ESP_LOGE(TAG, "SD Card not initialized");
-  #else
-    uint8_t cardType = SD.cardType();
-    if (cardType == CARD_MMC)
-      info.card_type = "MMC";
-    else if (cardType == CARD_SD)
-      info.card_type = "SDSC";
-    else if (cardType == CARD_SDHC)
-      info.card_type = "SDHC";
-    else
-      info.card_type = "UNKNOWN";
+		info.total_space = formatSize(SD.cardSize());
+		info.free_space = formatSize((SD.totalBytes() - SD.usedBytes()));
+		info.used_space = formatSize(SD.usedBytes());  
+	#endif
 
-    info.total_space = formatSize(SD.cardSize());
-    info.free_space = formatSize((SD.totalBytes() - SD.usedBytes()));
-    info.used_space = formatSize(SD.usedBytes());  
-  #endif
-
-  return info;
+	return info;
 }
 
 
 /**
- * @brief Get SD status
- * 
+ * @brief Check if SD card is loaded
+ *
  * @return true if SD card is loaded, false otherwise
  */
 bool Storage::getSdLoaded() const
 {
-  return isSdLoaded;
+  	return isSdLoaded;
 }
 
 /**
- * @brief Open a file on the SD card
- * 
- * @param path Path to the file
- * @param mode Mode in which to open the file
- * @return FILE* Pointer to the opened file
+ * @brief Open a file at the specified path
+ *
+ * @param path File path
+ * @param mode File open mode
+ * @return FILE* pointer to opened file, or nullptr on failure
  */
 FILE *Storage::open(const char *path, const char *mode)
 {
-  return fopen(path, mode);
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return nullptr;
+
+	FILE *file = fopen(path, mode);
+	xSemaphoreGive(readMutex);
+	return file;
 }
 
 /**
- * @brief Close a file on the SD card
- * 
- * @param file Pointer to the file
- * @return int 0 on success, EOF on error
+ * @brief Close an open file
+ *
+ * @param file FILE* pointer to file
+ * @return Result of fclose (0 on success, EOF on error)
  */
 int Storage::close(FILE *file)
 {
-  return fclose(file);
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return EOF;
+
+	int res = fclose(file);
+	xSemaphoreGive(readMutex);
+ 	return res;
 }
 
 /**
@@ -294,176 +335,296 @@ int Storage::close(FILE *file)
  */
 size_t Storage::size(const char *path)
 {
-  struct stat st;
-  if (stat(path, &st) == 0)
-    return st.st_size; 
-  return 0;
+	struct stat st;
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return 0;
+
+	int res = stat(path, &st);
+	xSemaphoreGive(readMutex);
+
+	if (res == 0)
+		return st.st_size; 
+	return 0;
 }
 
 /**
- * @brief Read a specified number of bytes from a file into a buffer
- * 
- * @param file Pointer to the file
- * @param buffer Buffer to read the bytes into
- * @param size Number of bytes to read
- * @return size_t Number of bytes actually read
+ * @brief Read from a file into a uint8_t buffer
+ *
+ * @details Optimized read operation that detects if the target buffer is DMA-capable (SRAM).
+ *          If it is, it performs a direct read using fread. For non-DMA buffers (like PSRAM),
+ *          it falls back to a chunked read using an intermediate internal DMA buffer.
+ *
+ * @param file   FILE* pointer to the open file.
+ * @param buffer Pointer to the destination buffer.
+ * @param size   Number of bytes to read.
+ * @return size_t Number of bytes successfully read.
  */
 size_t Storage::read(FILE *file, uint8_t *buffer, size_t size)
 {
-  if (!file)
-    return 0;
-  return fread(buffer, 1, size, file);
+    if (!file || !buffer)
+        return 0;
+
+    size_t totalRead = 0;
+
+    if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return 0;
+
+    if (esp_ptr_internal(buffer))
+    {
+        totalRead = fread(buffer, 1, size, file);
+    }
+    else
+    {
+        if (!dmaBuffer)
+        {
+            xSemaphoreGive(readMutex);
+            return 0;
+        }
+
+        while (totalRead < size)
+        {
+            size_t toRead = (size - totalRead > DMA_BUF_SIZE) ? DMA_BUF_SIZE : (size - totalRead);
+            size_t r = fread(dmaBuffer, 1, toRead, file);
+
+            if (r == 0)
+                break;
+
+            memcpy(buffer + totalRead, dmaBuffer, r);
+            totalRead += r;
+        }
+    }
+
+    xSemaphoreGive(readMutex);
+    return totalRead;
 }
 
 /**
- * @brief Read a specified number of chars from a file into a buffer
- * 
- * @param file Pointer to the file
- * @param buffer Buffer to read the chars into
+ * @brief Read from a file into a char buffer
+ *
+ * @param file FILE* pointer
+ * @param buffer Buffer to read into
  * @param size Number of bytes to read
- * @return size_t Number of chars actually read
+ * @return Number of bytes read
  */
 size_t Storage::read(FILE *file, char *buffer, size_t size)
 {
-  if (!file)
-    return 0;
-  return fread(buffer, 1, size, file);
+	return read(file, reinterpret_cast<uint8_t *>(buffer), size);
 }
 
 /**
- * @brief Write a specified number of bytes from a buffer to a file
- * 
- * @param file Pointer to the file
- * @param buffer Buffer containing the bytes to write
+ * @brief Write from a uint8_t buffer to a file
+ *
+ * @param file FILE* pointer
+ * @param buffer Buffer to write from
  * @param size Number of bytes to write
- * @return size_t Number of bytes actually written
+ * @return Number of bytes written
  */
 size_t Storage::write(FILE *file, const uint8_t *buffer, size_t size)
 {
-  if (!file)
-    return 0;
-  return fwrite(buffer, 1, size, file);
+	if (!file)
+		return 0;
+
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return 0;
+
+	size_t res = fwrite(buffer, 1, size, file);
+	xSemaphoreGive(readMutex);
+	return res;
 }
 
 /**
- * @brief Write a specified number of chars from a buffer to a file
- * 
- * @param file Pointer to the file
- * @param buffer Buffer containing the chars to write
- * @param size Number of chars to write
- * @return size_t Number of bytes actually written
+ * @brief Write from a char buffer to a file
+ *
+ * @param file FILE* pointer
+ * @param buffer Buffer to write from
+ * @param size Number of bytes to write
+ * @return Number of bytes written
  */
 size_t Storage::write(FILE *file, const char *buffer, size_t size)
 {
-  if (!file)
-    return 0;
-  return fwrite(buffer, 1, size, file);
+	if (!file)
+		return 0;
+
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return 0;
+
+	size_t res = fwrite(buffer, 1, size, file);
+	xSemaphoreGive(readMutex);
+	return res;
 }
 
 /**
- * @brief Check if a file exists on the SD card
- * 
- * @param path Path to the file
- * @return true if the file exists, false otherwise
+ * @brief Check if a file or directory exists
+ *
+ * @param path File or directory path
+ * @return true if it exists, false otherwise
  */
 bool Storage::exists(const char *path)
 {
-  struct stat st;
-  return stat(path, &st) == 0;
+	struct stat st;
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return false;
+
+	int res = stat(path, &st);
+	xSemaphoreGive(readMutex);
+	return res == 0;
 }
 
 /**
- * @brief Create a directory on the SD card
- * 
- * @param path Path to the directory
- * @return true if the directory was created successfully, false otherwise
+ * @brief Create a directory
+ *
+ * @param path Directory path
+ * @return true on success, false on failure
  */
 bool Storage::mkdir(const char *path)
 {
-  return ::mkdir(path, 0777) == 0;
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return false;
+
+	int res = ::mkdir(path, 0777);
+	xSemaphoreGive(readMutex);
+	return res == 0;
 }
 
 /**
- * @brief Remove a file from the SD card
- * 
- * @param path Path to the file
- * @return true if the file was removed successfully, false otherwise
+ * @brief Remove a file
+ *
+ * @param path File path
+ * @return true on success, false on failure
  */
 bool Storage::remove(const char *path)
 {
-  return ::remove(path) == 0;
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return false;
+
+  	int res = ::remove(path);
+	xSemaphoreGive(readMutex);
+	return res == 0;
 }
 
 /**
- * @brief Remove a directory from the SD card
- * 
- * @param path Path to the directory
- * @return true if the directory was removed successfully, false otherwise
+ * @brief Remove a directory
+ *
+ * @param path Directory path
+ * @return true on success, false on failure
  */
 bool Storage::rmdir(const char *path)
 {
-  return ::rmdir(path) == 0;
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return false;
+
+	int res = ::rmdir(path);
+	xSemaphoreGive(readMutex);
+	return res == 0;
 }
 
 /**
- * @brief Seek to a specific position in a file
- * 
- * @param file Pointer to the file
- * @param offset Number of bytes to offset from whence
- * @param whence Position from where offset is added
- *               (SEEK_SET, SEEK_CUR, SEEK_END)
- * @return int 0 on success, non-zero on error
+ * @brief Set the file position indicator
+ *
+ * @param file FILE* pointer
+ * @param offset Offset in bytes
+ * @param whence Position from where offset is added (SEEK_SET, SEEK_CUR, SEEK_END)
+ * @return Result of fseek (0 on success, nonzero on error)
  */
 int Storage::seek(FILE *file, long offset, int whence)
 {
-  if (!file)
-    return -1;
-  return fseek(file, offset, whence);
+	if (!file)
+		return -1;
+
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return -1;
+
+	int res = fseek(file, offset, whence);
+	xSemaphoreGive(readMutex);
+	return res;
+}
+
+size_t Storage::seekAndRead(FILE *file, long offset, uint8_t *buffer, size_t size)
+{
+    if (!file || !buffer) return 0;
+    size_t totalRead = 0;
+    if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE) return 0;
+    fseek(file, offset, SEEK_SET);
+    if (esp_ptr_internal(buffer))
+    {
+        totalRead = fread(buffer, 1, size, file);
+    }
+    else
+    {
+        if (dmaBuffer)
+        {
+            while (totalRead < size)
+            {
+                size_t toRead = (size - totalRead > DMA_BUF_SIZE) ? DMA_BUF_SIZE : (size - totalRead);
+                size_t r = fread(dmaBuffer, 1, toRead, file);
+                if (r == 0) break;
+                memcpy(buffer + totalRead, dmaBuffer, r);
+                totalRead += r;
+            }
+        }
+    }
+    xSemaphoreGive(readMutex);
+    return totalRead;
 }
 
 /**
- * @brief Write a string to a file without a newline
- * 
- * @param file Pointer to the file
- * @param str String to write
- * @return int Number of characters written, negative on error
+ * @brief Print a string to a file
+ *
+ * @param file FILE* pointer
+ * @param str String to print
+ * @return Number of characters written, or a negative value if an error occurs
  */
 int Storage::print(FILE *file, const char *str)
 {
-  if (!file)
-    return -1;
-  return fprintf(file, "%s", str);
+	if (!file)
+		return -1;
+
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return -1;
+
+	int res = fprintf(file, "%s", str);
+	xSemaphoreGive(readMutex);
+	return res;
 }
 
 /**
- * @brief Write a string to a file with a newline
- * 
- * @param file Pointer to the file
- * @param str String to write
- * @return int Number of characters written, negative on error
+ * @brief Print a string with a newline to a file
+ *
+ * @param file FILE* pointer
+ * @param str String to print
+ * @return Number of characters written, or a negative value if an error occurs
  */
 int Storage::println(FILE *file, const char *str)
 {
-  if (!file)
-    return -1;
-  return fprintf(file, "%s\n", str);
+	if (!file)
+		return -1;
+
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return -1;
+
+	int res = fprintf(file, "%s\n", str);
+	xSemaphoreGive(readMutex);
+	return res;
 }
 
 /**
- * @brief Get the number of bytes available to read from the file
- * 
- * @param file Pointer to the file
- * @return size_t Number of bytes available to read
+ * @brief Get number of available bytes left in the file
+ *
+ * @param file FILE* pointer
+ * @return Number of available bytes
  */
 size_t Storage::fileAvailable(FILE *file)
 {
-  if (!file)
-    return 0;
-  long current_pos = ftell(file);
-  fseek(file, 0, SEEK_END);
-  long end_pos = ftell(file);
-  fseek(file, current_pos, SEEK_SET);
-  return end_pos - current_pos;
+	if (!file)
+		return 0;
+
+	if (xSemaphoreTake(readMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+		return 0;
+
+	long current_pos = ftell(file);
+	fseek(file, 0, SEEK_END);
+	long end_pos = ftell(file);
+	fseek(file, current_pos, SEEK_SET);
+	xSemaphoreGive(readMutex);
+	return end_pos - current_pos;
 }
-
-

@@ -1,9 +1,12 @@
 /**
  * @file tasks.hpp
  * @author Jordi Gauchía (jgauchia@jgauchia.com)
- * @brief  Core Tasks functions
- * @version 0.2.2
- * @date 2025-05
+ * @brief  Core Tasks header definitions for GPS and CLI management
+ * @version 0.2.6
+ * @date 2026-05
+ * @details This header defines the interface for FreeRTOS tasks used for GPS data processing
+ *          and CLI interface management. It provides function declarations and configuration
+ *          constants for task management.
  */
 
 #pragma once
@@ -14,16 +17,39 @@
 #include "compass.hpp"
 #include "lvgl.h"
 #include "cli.hpp"
-//#include "mainScr.hpp"
 #include "globalGpxDef.h"
 #include "lvglFuncs.hpp"
 
-#define TASK_SLEEP_PERIOD_MS 5
+/**
+ * @struct SensorData
+ * @brief Holds the latest synchronized data from all non-GPS sensors.
+ */
+struct SensorData 
+{
+    float batteryPercent = 0.0f;
+    int16_t altitude = 0;
+    int heading = 0;
+    float temperature = 0.0f;
+    float pressure = 0.0f;
+    float humidity = 0.0f;
+};
+
+extern SensorData globalSensorData;
 
 void gpsTask(void *pvParameters);
+
 void initGpsTask();
 
+void sensorTask(void *pvParameters);
+
+void initSensorTask();
+
+void guiTask(void *pvParameters);
+
+void initGuiTask();
+
 #ifndef DISABLE_CLI
-  void cliTask(void *param);
-  void initCLITask();
+    void cliTask(void *param);
+    
+    void initCLITask();
 #endif
