@@ -1,4 +1,22 @@
-#pragma once
-#include <pgmspace.h>
+/**
+ * @file zoom.h
+ * @author Jordi Gauchía (jgauchia@jgauchia.com)
+ * @brief  LVGL - Zoom icon image descriptor
+ * @version 0.3.3
+ * @date 2026-10
+ */
 
-extern const unsigned char zoom_ico[] PROGMEM;
+#pragma once
+
+#include "lvgl.h"
+
+#ifndef LV_ATTRIBUTE_MEM_ALIGN
+    #define LV_ATTRIBUTE_MEM_ALIGN
+#endif
+
+#ifndef LV_ATTRIBUTE_IMAGE_ZOOM
+    #define LV_ATTRIBUTE_IMAGE_ZOOM
+#endif
+
+extern const LV_ATTRIBUTE_MEM_ALIGN LV_ATTRIBUTE_LARGE_CONST LV_ATTRIBUTE_IMAGE_ZOOM uint8_t zoom_map[];
+extern const lv_image_dsc_t zoomIcon;

@@ -2,57 +2,57 @@
  * @file satInfoScr.hpp
  * @author Jordi Gauchía (jgauchia@jgauchia.com)
  * @brief  LVGL - Satellite info screen 
- * @version 0.2.2
- * @date 2025-05
+ * @version 0.3.3
+ * @date 2026-10
  */
 
 #pragma once
 
 #include "globalGuiDef.h"
 #include "gps.hpp"
+#include "styles.hpp"
 
 /**
  * @brief Satellite SV Colors
  *
+ * Color definitions for active and inactive states of satellite systems in the UI.
  */
 // GPS
-#define GP_ACTIVE_COLOR lv_color_hex(0x104828)
-#define GP_INACTIVE_COLOR lv_color_hex(0x229954)
+#define GP_ACTIVE_COLOR     lv_color_hex(0x229954)  /**< Light active color for GPS satellites. */
+#define GP_INACTIVE_COLOR   lv_color_hex(0x104828)  /**< Dark inactive color for GPS satellites. */
+
 // GLONASS
-#define GL_ACTIVE_COLOR lv_color_hex(0x11364d)
-#define GL_INACTIVE_COLOR lv_color_hex(0x2471a3)
+#define GL_ACTIVE_COLOR     lv_color_hex(0x2471a3)  /**< Light active color for GLONASS satellites. */
+#define GL_INACTIVE_COLOR   lv_color_hex(0x11364d)  /**< Dark inactive color for GLONASS satellites. */
+
 // BEIDOU
-#define BD_ACTIVE_COLOR lv_color_hex(0x3b1c48)
-#define BD_INACTIVE_COLOR lv_color_hex(0x7d3c98)
+#define BD_ACTIVE_COLOR     lv_color_hex(0x7d3c98)  /**< Light active color for BEIDOU satellites. */
+#define BD_INACTIVE_COLOR   lv_color_hex(0x3b1c48)  /**< Dark inactive color for BEIDOU satellites. */
 
 /**
- * @brief Satellite Tracking Tile screen objects
+ * @brief Satellite Tracking Tile screen objects.
  *
+ * @details Objects used in the satellite tracking tile 
  */
-extern lv_obj_t *pdopLabel;
-extern lv_obj_t *hdopLabel;
-extern lv_obj_t *vdopLabel;
-extern lv_obj_t *altLabel;
-extern lv_obj_t *constCanvas;
-extern lv_obj_t *satelliteBar;               
-extern lv_chart_series_t *satelliteBarSerie; 
-extern lv_obj_t *constMsg;
+extern lv_obj_t *infoGrid;           /**< Grid for DOP/ALT labels. */
+extern lv_obj_t *pdopLabel;          /**< Label for PDOP value. */
+extern lv_obj_t *hdopLabel;          /**< Label for HDOP value. */
+extern lv_obj_t *vdopLabel;          /**< Label for VDOP value. */
+extern lv_obj_t *altLabel;           /**< Label for altitude value. */
+extern lv_obj_t *satRadar;           /**< Object for constellation visualization. */
+extern lv_obj_t *satelliteBar;       /**< Chart object for satellite signal bar. */
+extern lv_chart_series_t *satelliteBarSerie; /**< Series for satellite signal bar chart. */
+extern lv_obj_t *constMsg;           /**< Label for constellation status messages. */
 
 /**
- * @brief Satellite Constellation Layer Canvas Definition
- *
+ * @brief Satellite Constellation Drawing Definitions.
  */
- #define CONSTEL_COLOR lv_color_hex(0x515a5a)
- extern lv_layer_t canvasLayer;
- extern lv_layer_t satLayer;
+#define CONSTEL_COLOR lv_color_hex(0x515a5a)    /**< Color used for the constellation background. */
 
 
-void drawTextOnLayer(const char * text, lv_layer_t * layer, lv_point_t * p, lv_area_t * coords, lv_color_t color, const void * font, int16_t offset);
 void satelliteBarDrawEvent(lv_event_t *event);
 void constSatEvent(lv_event_t *event);
 void closeConstSatEvent(lv_event_t *event);
-void createConstCanvas(_lv_obj_t *screen);
+void createSatRadar(_lv_obj_t *screen);
 void satelliteScr(_lv_obj_t *screen);
 void drawSatSNR();
-void drawSatConst();
-void drawSatSky();

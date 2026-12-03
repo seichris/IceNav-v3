@@ -1,1380 +1,4692 @@
 /**
  * @file maps.cpp
  * @author Jordi Gauchía (jgauchia@jgauchia.com) - Render Maps
- * @author @aresta - https://github.com/aresta/ESP32_GPS - Vector Maps
  * @brief  Maps draw class
- * @version 0.2.2
- * @date 2025-05
+ * @version 0.3.3
+ * @date 2026-10
  */
 
 #include "maps.hpp"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include <cmath>
+#include <climits>
+#include <cstdio>
+#include <cstdint>
+#include <utility>
+#include "tasks.hpp"
+#include "mainScr.hpp"
+#include "navContext.hpp"
 
-extern Compass compass;
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+static inline uint32_t rgb565ToArgb8888(uint16_t c)
+{
+    uint8_t r = ((c >> 11) & 0x1F) * 255 / 31;
+    uint8_t g = ((c >> 5) & 0x3F) * 255 / 63;
+    uint8_t b = (c & 0x1F) * 255 / 31;
+    return 0xFF000000 | (r << 16) | (g << 8) | b;
+}
+
+// The map sprite stores RGB565 with the two bytes swapped (see rawColor in the render
+// helpers), so a DMA fill must be expanded from that same swapped value to land byte
+// for byte like the CPU path does.
+static inline uint32_t spriteColorToArgb8888(uint16_t c)
+{
+    return rgb565ToArgb8888((uint16_t)((c >> 8) | (c << 8)));
+}
+#endif
+#include "../../images/src/waypoint.h"
+
+#ifdef ENABLE_COMPASS
+    extern Compass compass;
+#endif
 extern Gps gps;
 extern Storage storage;
-extern std::vector<wayPoint> trackData;
-const char* TAG PROGMEM = "Maps";
+static const char* TAG = "MAPS";
 
-extern Point16::Point16(char *coordsPair)
+static uint32_t passCounter = 0;
+static uint32_t polyUs = 0;
+static uint32_t fillUs = 0;
+static uint32_t lineUs = 0;
+static uint32_t pointUs = 0;
+static uint32_t textUs = 0;
+static uint32_t trackUs = 0;
+static uint32_t polyCount = 0;
+static uint32_t lineCount = 0;
+static uint32_t totalUs = 0;
+static uint32_t decUs = 0;
+static uint32_t scrUs = 0;
+static uint32_t bkgUs = 0;
+static uint32_t wrUs = 0;
+static uint32_t rstUs = 0;
+static uint32_t yldUs = 0;
+static uint32_t srmUs = 0;
+static uint32_t atomicMaxUs = 0;
+static uint32_t yldCount = 0;
+static int64_t atomicMarkUs = 0;
+static uint32_t fillPx = 0;
+static uint32_t fillPxByLayer[16] = {};
+static uint32_t fillUsByLayer[16] = {};
+static uint32_t polyUsByLayer[16] = {};
+static uint32_t polyCntByLayer[16] = {};
+static bool passAggressive = false;
+static uint32_t linePx = 0;
+static uint32_t trkPx = 0;
+static uint32_t ppaTiles = 0;
+static uint32_t ppaUs = 0;
+static uint32_t polyDecUs = 0;
+static uint32_t rstFreeUs = 0;
+static uint32_t rstOpenUs = 0;
+static uint32_t decLoadUs = 0;
+static uint32_t decDecUs = 0;
+static uint32_t decLoadMaxUs = 0;
+static uint32_t yldDelayUs = 0;
+static uint32_t yldWaitUs = 0;
+static uint32_t yldContend = 0;
+static char yldRival[16] = "none";
+static const int64_t YLD_CONTENTION_US = 3000;
+
+enum class HoldPhase : uint8_t
 {
-  char *next;
-  x = (int16_t)round(strtod(coordsPair, &next)); // 1st coord // TODO: change by strtol and test
-  y = (int16_t)round(strtod(++next, NULL));      // 2nd coord
-}
+    Rst = 0,
+    Scr,
+    Lbl,
+    Tile,
+    Srm,
+    Bkg,
+    Paint,
+    Trk,
+    Tail,
+    Count
+};
 
-bool BBox::containsPoint(const Point32 p) { return p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y; }
-
-bool BBox::intersects(BBox b)
+static const char* const holdPhaseName[static_cast<uint8_t>(HoldPhase::Count)] =
 {
-  if (b.min.x > max.x || b.max.x < min.x || b.min.y > max.y || b.max.y < min.y)
-    return false;
-   return true;
+    "rst", "scr", "lbl", "tile", "srm", "bkg", "paint", "trk", "tail"
+};
+static uint32_t holdMaxUs = 0;
+static int64_t holdPhaseStartUs = 0;
+static uint32_t holdUsByPhase[static_cast<uint8_t>(HoldPhase::Count)] = {};
+static uint8_t holdPhase = static_cast<uint8_t>(HoldPhase::Rst);
+static uint8_t holdMaxPhase = static_cast<uint8_t>(HoldPhase::Rst);
+
+static inline void resetPassCounters()
+{
+    totalUs = 0;
+    polyUs = 0;
+    fillUs = 0;
+    lineUs = 0;
+    pointUs = 0;
+    textUs = 0;
+    trackUs = 0;
+    polyCount = 0;
+    lineCount = 0;
+    decUs = 0;
+    scrUs = 0;
+    bkgUs = 0;
+    wrUs = 0;
+    rstUs = 0;
+    yldUs = 0;
+    srmUs = 0;
+    atomicMaxUs = 0;
+    yldCount = 0;
+    fillPx = 0;
+    for (uint8_t i = 0; i < 16; i++)
+    {
+        fillPxByLayer[i] = 0;
+        fillUsByLayer[i] = 0;
+        polyUsByLayer[i] = 0;
+        polyCntByLayer[i] = 0;
+    }
+    passAggressive = false;
+    linePx = 0;
+    trkPx = 0;
+    ppaTiles = 0;
+    ppaUs = 0;
+    polyDecUs = 0;
+    rstFreeUs = 0;
+    rstOpenUs = 0;
+    decLoadUs = 0;
+    decDecUs = 0;
+    decLoadMaxUs = 0;
+    yldDelayUs = 0;
+    yldWaitUs = 0;
+    yldContend = 0;
+    snprintf(yldRival, sizeof(yldRival), "none");
+    holdMaxUs = 0;
+    holdMaxPhase = static_cast<uint8_t>(HoldPhase::Rst);
+    for (uint8_t i = 0; i < static_cast<uint8_t>(HoldPhase::Count); i++)
+        holdUsByPhase[i] = 0;
 }
+static const uint16_t PREFETCH_MIN_SPEED_KMH = 5;
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+static const uint8_t PREFETCH_PIN_FRAMES = 4;
+static const uint8_t PREFETCH_MAX_LOAD_PER_PASS = 4;
+static const float PREFETCH_DIR_AXIS_RATIO = 2.41421f;
+#endif
+static const float PREFETCH_MIN_DRAG_VELOCITY = 0.5f;
+#if defined(EXTRA_LARGE_SCREEN)
+static const float INERTIA_LOD_MIN_VELOCITY = 0.5f;
+#endif
+
+static bool aggressiveLod = false;
+
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+// Render task that issued the SRM; the ISR wakes it instead of letting it poll.
+static TaskHandle_t srmWaiterHandle = nullptr;
+
+/**
+ * @brief PPA SRM completion callback (ISR context).
+ *
+ *        Clears the in-flight flag so the render task knows the copy has finished,
+ *        and wakes that task so it stops polling for it.
+ */
+static bool ppaSrmDoneCb(ppa_client_handle_t, ppa_event_data_t*, void* user_data)
+{
+    if (user_data)
+        *(volatile bool*)user_data = false;
+    BaseType_t woken = pdFALSE;
+    if (srmWaiterHandle)
+        vTaskNotifyGiveFromISR(srmWaiterHandle, &woken);
+    return woken == pdTRUE;
+}
+#endif
 
 /**
  * @brief Map Class constructor
- *
  */
-Maps::Maps() {}
-
-// Render Map Private section
+Maps::Maps() : vectorZoom(0),
+               vectorNeedsRender(true),
+               mapTlX(-1),
+               mapTlY(-1),
+               lastRenderedHeading(0xFFFF),
+               lastRenderedArrowPos({-32768, -32768}),
+               lastRenderedDisplayOffsetX(-32768),
+               lastRenderedDisplayOffsetY(-32768),
+               mapTilt(60.0f),
+               focalLength(300.0f){
+    static_assert(Maps::MAX_FEATURE_POOL_SIZE <= 65535U,
+        "featurePool index stored as uint16_t — pool size must not exceed 65535");
+    // PSRAM reservations, mutexes and the render task are created in initMap(),
+    // not here: on the ESP32-P4 the PSRAM and the scheduler are not ready during
+    // global C++ constructors, so allocating SPIRAM in this ctor aborts at boot.
+    }
 
 /**
- * @brief Get pixel X position from OpenStreetMap Render map longitude
+ * @brief Allocate PSRAM pools, sync primitives and start the render task.
  *
- * @param f_lon -> longitude
- * @param zoom -> zoom
- * @param tileSize -> tile size
- * @return X position
+ * @details Split out of the constructor so it runs from setup(), when PSRAM and
+ *          the FreeRTOS scheduler are available.
+ */
+void Maps::initResources()
+{
+    projBuf32X.reserve(MAX_POLYGON_POINTS);
+    projBuf32Y.reserve(MAX_POLYGON_POINTS);
+    decodedCoords.reserve(MAX_POLYGON_POINTS * 2);
+    edgePool.reserve(EDGE_POOL_RESERVE);
+    edgeBuckets.resize(tileHeight, -1);
+    featurePool.reserve(MAX_FEATURE_POOL_SIZE);
+
+    for (int i = 0; i < 16; i++)
+    {
+        layers[i].reserve(MAX_FEATURE_POOL_SIZE / 4);
+        layersCasing[i].reserve(MAX_FEATURE_POOL_SIZE / 8);
+        layersText[i].reserve(MAX_FEATURE_POOL_SIZE / 16);
+    }
+
+    ringEndsCache.reserve(MAX_POLYGON_POINTS);
+    placedLabelsCache.reserve(MAX_PLACED_LABELS);
+    vectorCache.reserve(NAV_DATA_CACHE_SIZE);
+    bufferFreeList.reserve(NAV_DATA_CACHE_SIZE);
+    mapMutex = xSemaphoreCreateRecursiveMutex();
+    mapEventGroup = xEventGroupCreate();
+    xEventGroupSetBits(mapEventGroup, MAP_EVENT_FREE);
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    if (ppaFillClient == nullptr)
+    {
+        ppa_client_config_t cfg = {};
+        cfg.oper_type = PPA_OPERATION_FILL;
+        cfg.max_pending_trans_num = 1;
+        ppa_register_client(&cfg, &ppaFillClient);
+    }
+    if (ppaBlendClient == nullptr)
+    {
+        ppa_client_config_t cfg = {};
+        cfg.oper_type = PPA_OPERATION_BLEND;
+        cfg.max_pending_trans_num = 1;
+        ppa_register_client(&cfg, &ppaBlendClient);
+    }
+    if (ppaSrmClient == nullptr)
+    {
+        ppa_client_config_t cfg = {};
+        cfg.oper_type = PPA_OPERATION_SRM;
+        cfg.max_pending_trans_num = 1;
+        ppa_register_client(&cfg, &ppaSrmClient);
+    }
+    if (ppaSrmClient != nullptr)
+    {
+        ppa_event_callbacks_t cbs = {};
+        cbs.on_trans_done = ppaSrmDoneCb;
+        ppa_client_register_event_callbacks(ppaSrmClient, &cbs);
+    }
+#endif
+    xTaskCreatePinnedToCore(mapRenderTask, "MapRenderTask", 6144, this, 2, &mapRenderTaskHandle, 0);
+}
+
+/**
+ * @brief Computes the Mercator northing (merc_n) from a latitude in degrees.
+ *
+ * @details Shared helper used by lat2posy() and lat2tiley() to avoid duplicating
+ *          the same trigonometric projection calculation.
+ *
+ * @param f_lat Latitude in degrees.
+ * @return Mercator northing value (natural log of the secant-tangent term).
+ */
+static float calcMercatorN(float f_lat)
+{
+    float lat_rad = f_lat * static_cast<float>(M_PI) / 180.0f;
+    return logf(tanf(lat_rad) + 1.0f / cosf(lat_rad));
+}
+
+/**
+ * @brief Get pixel X position from longitude
+ *
+ * @param f_lon Longitude coordinate.
+ * @param zoom Zoom level.
+ * @param tileSize Size of the map tile in pixels.
+ * @return Pixel X position within the tile.
  */
 uint16_t Maps::lon2posx(float f_lon, uint8_t zoom, uint16_t tileSize)
 {
-  return ((uint16_t)(((f_lon + 180.0) / 360.0 * (pow(2.0, zoom)) * tileSize)) % tileSize);
+    uint32_t scale = 1 << zoom;
+    return static_cast<uint16_t>(((f_lon + 180.0f) / 360.0f * scale * tileSize)) % tileSize;
 }
 
 /**
- * @brief Get pixel Y position from OpenStreetMap Render map latitude
+ * @brief Get pixel Y position from latitude
  *
- * @param f_lat -> latitude
- * @param zoom -> zoom
- * @param tileSize -> tile size
- * @return Y position
+ * @param f_lat Latitude coordinate.
+ * @param zoom Zoom level.
+ * @param tileSize Size of the map tile in pixels.
+ * @return Pixel Y position within the tile.
  */
 uint16_t Maps::lat2posy(float f_lat, uint8_t zoom, uint16_t tileSize)
 {
-  return ((uint16_t)(((1.0 - log(tan(f_lat * M_PI / 180.0) + 1.0 / cos(f_lat * M_PI / 180.0)) / M_PI) / 2.0 * (pow(2.0, zoom)) * tileSize)) % tileSize);
+    float merc_n = calcMercatorN(f_lat);
+    uint32_t scale = 1 << zoom;
+    float total_scale = scale * tileSize;
+    return static_cast<uint16_t>(((1.0f - merc_n / static_cast<float>(M_PI)) / 2.0f * total_scale)) % tileSize;
 }
 
 /**
- * @brief Get TileX for OpenStreetMap files
+ * @brief Get TileX for OSM files
  *
- * @param f_lon -> longitude
- * @param zoom -> zoom
- * @return X value (folder)
+ * @param f_lon Longitude coordinate.
+ * @param zoom Zoom level.
+ * @return X tile index.
  */
-uint32_t Maps::lon2tilex(double f_lon, uint8_t zoom)
+uint32_t Maps::lon2tilex(float f_lon, uint8_t zoom)
 {
-  double rawTile = (f_lon + 180.0) / 360.0 * pow(2.0, zoom);
-  rawTile += 1e-6;
-  return (uint32_t)(floor(rawTile));
+    uint32_t scale = 1 << zoom;
+    float rawTile = (f_lon + 180.0f) / 360.0f * scale;
+    rawTile += 1e-6f;
+    return static_cast<uint32_t>(rawTile);
 }
 
 /**
- * @brief Get TileY for OpenStreetMap files
+ * @brief Get TileY for OSM files
  *
- * @param f_lat -> latitude
- * @param zoom  -> zoom
- * @return Y value (file)
+ * @param f_lat Latitude coordinate.
+ * @param zoom Zoom level.
+ * @return Y tile index.
  */
-uint32_t Maps::lat2tiley(double f_lat, uint8_t zoom)
+uint32_t Maps::lat2tiley(float f_lat, uint8_t zoom)
 {
-  double rawTile = (1.0 - log(tan(f_lat * M_PI / 180.0) + 1.0 / cos(f_lat * M_PI / 180.0)) / M_PI) / 2.0 * pow(2.0, zoom);
-  rawTile += 1e-6;
-  return (uint32_t)(floor(rawTile));
+    float merc_n = calcMercatorN(f_lat);
+    uint32_t scale = 1 << zoom;
+    float rawTile = (1.0f - merc_n / static_cast<float>(M_PI)) / 2.0f * scale;
+    rawTile += 1e-6f;
+    return static_cast<uint32_t>(rawTile);
 }
 
 /**
- * @brief Get Longitude from OpenStreetMap files
+ * @brief Get Longitude from tile X
  *
- * @param tileX -> tile X
- * @param zoom  -> zoom
- * @return longitude
+ * @param tileX Tile X index.
+ * @param zoom Zoom level.
+ * @return Longitude coordinate.
  */
-double Maps::tilex2lon(uint32_t tileX, uint8_t zoom)
+float Maps::tilex2lon(uint32_t tileX, uint8_t zoom)
 {
-  return tileX / pow(2.0, zoom) * 360.0 - 180.0;
+    uint32_t scale = 1 << zoom;
+    return static_cast<float>(tileX) * 360.0f / scale - 180.0f;
 }
 
 /**
- * @brief Get Latitude from OpenStreetMap files
+ * @brief Get Latitude from tile Y
  *
- * @param tileX -> tile Y
- * @param zoom  -> zoom
- * @return latitude
+ * @param tileY Tile Y index.
+ * @param zoom Zoom level.
+ * @return Latitude coordinate.
  */
-double Maps::tiley2lat(uint32_t tileY, uint8_t zoom)
+float Maps::tiley2lat(uint32_t tileY, uint8_t zoom)
 {
-  double n = M_PI - 2.0 * M_PI * tileY / pow(2.0, zoom);
-  return 180.0 / M_PI * atan(sinh(n));
+    float scale = static_cast<float>(1 << zoom);
+    float n = static_cast<float>(M_PI) * (1.0f - 2.0f * static_cast<float>(tileY) / scale);
+    return 180.0f / static_cast<float>(M_PI) * atanf(sinhf(n));
 }
 
 /**
- * @brief Get the map tile structure from GPS Coordinates
- *
- * @param lon -> Longitude
- * @param lat -> Latitude
- * @param zoomLevel -> zoom level
- * @param offsetX -> Tile Offset X
- * @param offsetY -> Tile Offset Y
- * @return MapTile -> Map Tile structure
+ * @brief Get map tile structure from GPS Coordinates
+ * 
+ * @param lon Longitude
+ * @param lat Latitude
+ * @param zoomLevel Zoom level
+ * @param offsetX X Screen tile offset
+ * @param offsetY Y Screen tile offset
+ * @return Maps::MapTile structure
  */
-Maps::MapTile Maps::getMapTile(double lon, double lat, uint8_t zoomLevel, int8_t offsetX, int8_t offsetY)
+Maps::MapTile Maps::getMapTile(float lon, float lat, uint8_t zoomLevel, int8_t offsetX, int8_t offsetY)
 {
-  char tileFile[255];
-  uint32_t x = Maps::lon2tilex(lon, zoomLevel) + offsetX;
-  uint32_t y = Maps::lat2tiley(lat, zoomLevel) + offsetY;
-
-  sprintf(tileFile, mapRenderFolder, zoomLevel, x, y);
-  MapTile data;
-  strcpy(data.file,tileFile);
-  data.tilex = x;
-  data.tiley = y;
-  data.zoom = zoomLevel;
-  data.lat = lat;
-  data.lon = lon;
-  return data;
-}
-
-// Vector Map Private section
-
-/**
- * @brief Get pixel Y position from OpenStreetMap Vector map latitude
- *
- * @param lat -> latitude
- * @return Y position
- */
-double Maps::lat2y(double lat)
-{
-  return log(tan(DEG2RAD(lat) / 2 + M_PI / 4)) * EARTH_RADIUS;
+    MapTile data;
+    data.tilex = Maps::lon2tilex(lon, zoomLevel) + offsetX;
+    data.tiley = Maps::lat2tiley(lat, zoomLevel) + offsetY;
+    data.zoom = zoomLevel;
+    data.lat = lat; 
+    data.lon = lon;
+    snprintf(data.file, sizeof(data.file), mapRenderFolder, zoomLevel, data.tilex, data.tiley);
+    return data;
 }
 
 /**
- * @brief Get pixel X position from OpenStreetMap Vector map longitude
- *
- * @param lon -> longitude
- * @return X position
- */
-double Maps::lon2x(double lon)
-{
-  return DEG2RAD(lon) * EARTH_RADIUS;
-}
-
-/**
- * @brief Get longitude from X position in Vector Map (Mercator projection)
- *
- * @param x -> X position
- * @return longitude
- */
-double Maps::mercatorX2lon(double x)
-{
-  return (x / EARTH_RADIUS) * (180.0 / M_PI);
-}
-
-/**
- * @brief Get latitude from Y position in Vector Map (Mercator projection)
- *
- * @param y -> Y position
- * @return latitude
- */
-double Maps::mercatorY2lat(double y)
-{
-  return (atan(sinh(y / EARTH_RADIUS))) * (180.0 / M_PI);
-}
-
-/**
- * @brief Points to screen coordinates
- *
- * @param pxy
- * @param screenCenterxy
- * @return int16_t
- */
-int16_t Maps::toScreenCoord(const int32_t pxy, const int32_t screenCenterxy)
-{
-  return round((double)(pxy - screenCenterxy) / zoom) + (double)Maps::tileWidth / 2;
-}
-
-/**
- * @brief Returns int16 or 0 if empty
- *
- * @param file
- * @return int16_t
- */
-int16_t Maps::parseInt16(char *file)
-{
-  char num[16];
-  uint8_t i;
-  char c;
-  i = 0;
-  c = file[Maps::idx];
-  if (c == '\n')
-    return 0;
-  while (c >= '0' && c <= '9')
-  {
-    assert(i < 15);
-    c = file[Maps::idx];
-    num[i] = c;
-    Maps::idx++;
-    i++;
-
-    c = file[Maps::idx];
-  }
-  num[i] = '\0';
-
-  if (c != ';' && c != ',' && c != '\n')
-  {
-    ESP_LOGE(TAG, "parseInt16 error: %c %i", c, c);
-    ESP_LOGE(TAG, "Num: [%s]", num);
-    while (1);
-  }
-  try
-  {
-    Maps::idx++;
-    return std::stoi(num);
-  }
-  catch (std::invalid_argument)
-  {
-    ESP_LOGE(TAG, "parseInt16 invalid_argument: [%c] [%s]", c, num);
-  }
-  catch (std::out_of_range)
-  {
-    ESP_LOGE(TAG, "parseInt16 out_of_range: [%c] [%s]", c, num);
-  }
-  return -1;
-}
-
-/**
- * @brief Returns the string until terminator char or newline. The terminator character is not included but consumed from stream.
- *
- * @param file
- * @param terminator
- * @param str
- */
-void Maps::parseStrUntil(char *file, char terminator, char *str)
-{
-  uint8_t i;
-  char c;
-  i = 0;
-  c = file[Maps::idx];
-  while (c != terminator && c != '\n')
-  {
-    assert(i < 29);
-    str[i] = c;
-    Maps::idx++;
-    i++;
-    c = file[Maps::idx];
-  }
-  str[i] = '\0';
-  Maps::idx++;
-}
-
-/**
- * @brief Parse vector file to coords
- *
- * @param file
- * @param points
- */
-void Maps::parseCoords(char *file, std::vector<Point16> &points)
-{
-  char str[30];
-  assert(points.size() == 0);
-  Point16 point;
-  while (true)
-  {
-    try
-    {
-      parseStrUntil(file, ',', str);
-      if (str[0] == '\0')
-        break;
-      point.x = (int16_t)std::stoi(str);
-      parseStrUntil(file, ';', str);
-      assert(str[0] != '\0');
-      point.y = (int16_t)std::stoi(str);
-    }
-    catch (std::invalid_argument)
-    {
-      ESP_LOGE(TAG, "parseCoords invalid_argument: %s", str);
-    }
-    catch (std::out_of_range)
-    {
-      ESP_LOGE(TAG, "parseCoords out_of_range: %s", str);
-    }
-    points.push_back(point);
-  }
-}
-
-/**
- * @brief Parse Mapbox
- *
- * @param str
- * @return BBox
- */
-BBox Maps::parseBbox(String str)
-{
-  char *next;
-  int32_t x1 = (int32_t)strtol(str.c_str(), &next, 10);
-  int32_t y1 = (int32_t)strtol(++next, &next, 10);
-  int32_t x2 = (int32_t)strtol(++next, &next, 10);
-  int32_t y2 = (int32_t)strtol(++next, NULL, 10);
-  return BBox(Point32(x1, y1), Point32(x2, y2));
-}
-
-/**
- * @brief Read vector map file to memory block
- *
- * @param fileName
- * @return MapBlock*
- */
-Maps::MapBlock *Maps::readMapBlock(String fileName)
-{
-  ESP_LOGI(TAG, "readMapBlock: %s", fileName.c_str());
-  char str[30];
-  MapBlock *mblock = new MapBlock();
-  std::string filePath = fileName.c_str() + std::string(".fmp");
-  ESP_LOGI(TAG, "File: %s", filePath.c_str());
-
-  FILE *file_ = storage.open(filePath.c_str(), "r");
-
-  if (!file_)
-  {
-    Maps::isMapFound = false;
-    mblock->inView = false;
-    return mblock;
-  }
-  else
-  {
-    size_t fileSize = storage.size(filePath.c_str());
-
-#ifdef BOARD_HAS_PSRAM
-    char *file = (char *)ps_malloc(fileSize + 1);
-#else
-    char *file = (char *)malloc(fileSize + 1);
-#endif
-
-    storage.read(file_, file, fileSize);
-    Maps::isMapFound = true;
-
-    uint32_t line = 0;
-    Maps::idx = 0;
-
-    // read polygons
-    Maps::parseStrUntil(file, ':', str);
-    if (strcmp(str, "Polygons") != 0)
-    {
-      ESP_LOGE(TAG, "Map error. Expected Polygons instead of: %s", str);
-      while (0);
-    }
-
-    int16_t count = Maps::parseInt16(file);
-    assert(count > 0);
-    line++;
-
-    uint32_t totalPoints = 0;
-    Polygon polygon;
-    Point16 p;
-    while (count > 0)
-    {
-      Maps::parseStrUntil(file, '\n', str); // color
-      assert(str[0] == '0' && str[1] == 'x');
-      polygon.color = (uint16_t)std::stoul(str, nullptr, 16);
-      line++;
-
-      Maps::parseStrUntil(file, '\n', str); // maxZoom
-      polygon.maxZoom = str[0] ? (uint8_t)std::stoi(str) : MAX_ZOOM;
-      line++;
-
-      Maps::parseStrUntil(file, ':', str);
-      if (strcmp(str, "bbox") != 0)
-      {
-        ESP_LOGE(TAG, "bbox error tag. Line %i : %s", line, str);
-        while (true);
-      }
-      polygon.bbox.min.x = Maps::parseInt16(file);
-      polygon.bbox.min.y = Maps::parseInt16(file);
-      polygon.bbox.max.x = Maps::parseInt16(file);
-      polygon.bbox.max.y = Maps::parseInt16(file);
-
-      line++;
-      polygon.points.clear();
-      Maps::parseStrUntil(file, ':', str);
-      if (strcmp(str, "coords") != 0)
-      {
-        ESP_LOGE(TAG, "coords error tag. Line %i : %s", line, str);
-        while (true);
-      }
-
-      Maps::parseCoords(file, polygon.points);
-      line++;
-      mblock->polygons.push_back(polygon);
-      totalPoints += polygon.points.size();
-      count--;
-    }
-    assert(count == 0);
-
-    // read lines
-    Maps::parseStrUntil(file, ':', str);
-    if (strcmp(str, "Polylines") != 0)
-      ESP_LOGE(TAG, "Map error. Expected Polylines instead of: %s", str);
-    count = Maps::parseInt16(file);
-    assert(count > 0);
-    line++;
-
-    Polyline polyline;
-    while (count > 0)
-    {
-      Maps::parseStrUntil(file, '\n', str); // color
-      assert(str[0] == '0' && str[1] == 'x');
-      polyline.color = (uint16_t)std::stoul(str, nullptr, 16);
-      line++;
-      Maps::parseStrUntil(file, '\n', str); // width
-      polyline.width = str[0] ? (uint8_t)std::stoi(str) : 1;
-      line++;
-      Maps::parseStrUntil(file, '\n', str); // maxZoom
-      polyline.maxZoom = str[0] ? (uint8_t)std::stoi(str) : MAX_ZOOM;
-      line++;
-
-      Maps::parseStrUntil(file, ':', str);
-      if (strcmp(str, "bbox") != 0)
-      {
-        ESP_LOGE(TAG, "bbox error tag. Line %i : %s", line, str);
-        while (true);
-      }
-
-      polyline.bbox.min.x = Maps::parseInt16(file);
-      polyline.bbox.min.y = Maps::parseInt16(file);
-      polyline.bbox.max.x = Maps::parseInt16(file);
-      polyline.bbox.max.y = Maps::parseInt16(file);
-
-      line++;
-
-      polyline.points.clear();
-      Maps::parseStrUntil(file, ':', str);
-      if (strcmp(str, "coords") != 0)
-      {
-        ESP_LOGI(TAG, "coords tag. Line %i : %s", line, str);
-        while (true);
-      }
-      Maps::parseCoords(file, polyline.points);
-      line++;
-      mblock->polylines.push_back(polyline);
-      totalPoints += polyline.points.size();
-      count--;
-    }
-    assert(count == 0);
-    storage.close(file_);
-    delete[] file;
-    return mblock;
-  }
-}
-
-/**
- * @brief Fill polygon routine
- *
- * @param points
- * @param color
- */
-void Maps::fillPolygon(Polygon p, TFT_eSprite &map) // scanline fill algorithm
-{
-  int16_t maxY = p.bbox.max.y;
-  int16_t minY = p.bbox.min.y;
-
-  if (maxY >= Maps::tileHeight)
-    maxY = Maps::tileHeight - 1;
-  if (minY < 0)
-    minY = 0;
-  if (minY >= maxY)
-    return;
-
-  int16_t nodeX[p.points.size()], pixelY;
-
-  //  Loop through the rows of the image.
-  int16_t nodes, i, swap;
-  for (pixelY = minY; pixelY <= maxY; pixelY++)
-  { //  Build a list of nodes.
-    nodes = 0;
-    for (int i = 0; i < (p.points.size() - 1); i++)
-    {
-      if ((p.points[i].y < pixelY && p.points[i + 1].y >= pixelY) ||
-          (p.points[i].y >= pixelY && p.points[i + 1].y < pixelY))
-      {
-        nodeX[nodes++] =
-                        p.points[i].x + double(pixelY - p.points[i].y) / double(p.points[i + 1].y - p.points[i].y) *
-                        double(p.points[i + 1].x - p.points[i].x);
-      }
-    }
-    assert(nodes < p.points.size());
-
-    //  Sort the nodes, via a simple “Bubble” sort.
-    i = 0;
-    while (i < nodes - 1)
-    { // TODO: rework
-      if (nodeX[i] > nodeX[i + 1])
-      {
-        swap = nodeX[i];
-        nodeX[i] = nodeX[i + 1];
-        nodeX[i + 1] = swap;
-        i = 0;
-      }
-      else
-        i++;
-    }
-
-    //  Fill the pixels between node pairs.
-    for (i = 0; i <= nodes - 2; i += 2)
-    {
-      if (nodeX[i] > Maps::tileWidth)
-        break;
-      if (nodeX[i + 1] < 0)
-        continue;
-      if (nodeX[i] < 0)
-        nodeX[i] = 0;
-      if (nodeX[i + 1] > Maps::tileWidth)
-        nodeX[i + 1] = Maps::tileWidth;
-      map.drawLine(nodeX[i], Maps::tileHeight - pixelY, nodeX[i + 1], Maps::tileHeight - pixelY, p.color);
-    }
-  }
-}
-
-/**
- * @brief Get bounding objects in memory block
- *
- * @param memBlocks
- * @param bbox
- */
-void Maps::getMapBlocks(BBox &bbox, Maps::MemCache &memCache)
-{
-  ESP_LOGI(TAG, "getMapBlocks %i", millis());
-  for (MapBlock *block : memCache.blocks)
-  {
-    block->inView = false;
-  }
-  // loop the 4 corners of the bbox and find the files that contain them
-  for (Point32 point : {bbox.min, bbox.max, Point32(bbox.min.x, bbox.max.y), Point32(bbox.max.x, bbox.min.y)})
-  {
-    bool found = false;
-    int32_t blockMinX = point.x & (~MAPBLOCK_MASK);
-    int32_t blockMinY = point.y & (~MAPBLOCK_MASK);
-
-    // check if the needed block is already in memory
-    for (MapBlock *memblock : memCache.blocks)
-    {
-      if (blockMinX == memblock->offset.x && blockMinY == memblock->offset.y)
-      {
-        memblock->inView = true;
-        found = true;
-        break;
-      }
-    }
-    if (found)
-      continue;
-
-    ESP_LOGI(TAG, "load from disk (%i, %i) %i", blockMinX, blockMinY, millis());
-    // block is not in memory => load from disk
-    int32_t blockX = (blockMinX >> MAPBLOCK_SIZE_BITS) & MAPFOLDER_MASK;
-    int32_t blockY = (blockMinY >> MAPBLOCK_SIZE_BITS) & MAPFOLDER_MASK;
-    int32_t folderNameX = blockMinX >> (MAPFOLDER_SIZE_BITS + MAPBLOCK_SIZE_BITS);
-    int32_t folderNameY = blockMinY >> (MAPFOLDER_SIZE_BITS + MAPBLOCK_SIZE_BITS);
-    char folderName[12];
-    snprintf(folderName, 9, "%+04d%+04d", folderNameX, folderNameY);              // force sign and 4 chars per number
-    String fileName = mapVectorFolder + folderName + "/" + blockX + "_" + blockY; //  /maps/123_456/777_888
-
-    // check if cache is full
-    if (memCache.blocks.size() >= MAPBLOCKS_MAX)
-    {
-      // remove first one, the oldest
-      ESP_LOGV(TAG, "Deleting freeHeap: %i", esp_get_free_heap_size());
-      MapBlock *firstBlock = memCache.blocks.front();
-      delete firstBlock;                              // free memory
-      memCache.blocks.erase(memCache.blocks.begin()); // remove pointer from the vector
-      ESP_LOGV(TAG, "Deleted freeHeap: %i", esp_get_free_heap_size());
-    }
-
-    MapBlock *newBlock = Maps::readMapBlock(fileName);
-    if (Maps::isMapFound)
-    {
-      newBlock->inView = true;
-      newBlock->offset = Point32(blockMinX, blockMinY);
-      memCache.blocks.push_back(newBlock); // add the block to the memory cache
-      assert(memCache.blocks.size() <= MAPBLOCKS_MAX);
-
-      ESP_LOGI(TAG, "Block readed from SD card: %p", newBlock);
-      ESP_LOGI(TAG, "FreeHeap: %i", esp_get_free_heap_size());
-    }
-  }
-
-  ESP_LOGI(TAG, "memCache size: %i %i", memCache.blocks.size(), millis());
-}
-
-/**
- * @brief Generate vectorized map
- *
- * @param viewPort
- * @param memblocks
- * @param map -> Map Sprite
- * @param zoom -> Zoom Level
- */
-void Maps::readVectorMap(Maps::ViewPort &viewPort, Maps::MemCache &memCache, TFT_eSprite &map, uint8_t zoom)
-{
-  Polygon newPolygon;
-  map.fillScreen(BACKGROUND_COLOR);
-  uint32_t totalTime = millis();
-  ESP_LOGI(TAG, "Draw start %i", totalTime);
-  int16_t p1x, p1y, p2x, p2y;
-  if (Maps::isMapFound)
-  {
-    for (MapBlock *mblock : memCache.blocks)
-    {
-      uint32_t blockTime = millis();
-      if (!mblock->inView)
-        continue;
-
-      // block to draw
-      Point16 screen_center_mc = viewPort.center.toPoint16() - mblock->offset.toPoint16(); // screen center with features coordinates
-      BBox screen_bbox_mc = viewPort.bbox - mblock->offset;                                // screen boundaries with features coordinates
-
-      ////// Polygons
-      for (Polygon polygon : mblock->polygons)
-      {
-        if (zoom > polygon.maxZoom)
-          continue;
-        if (!polygon.bbox.intersects(screen_bbox_mc))
-          continue;
-        newPolygon.color = polygon.color;
-        newPolygon.bbox.min.x = Maps::toScreenCoord(polygon.bbox.min.x, screen_center_mc.x);
-        newPolygon.bbox.min.y = Maps::toScreenCoord(polygon.bbox.min.y, screen_center_mc.y);
-        newPolygon.bbox.max.x = Maps::toScreenCoord(polygon.bbox.max.x, screen_center_mc.x);
-        newPolygon.bbox.max.y = Maps::toScreenCoord(polygon.bbox.max.y, screen_center_mc.y);
-
-        newPolygon.points.clear();
-        for (Point16 p : polygon.points)
-        { // TODO: move to fillPolygon
-          newPolygon.points.push_back(Point16(
-              Maps::toScreenCoord(p.x, screen_center_mc.x),
-              Maps::toScreenCoord(p.y, screen_center_mc.y)));
-        }
-        Maps::fillPolygon(newPolygon, map);
-      }
-      ESP_LOGI(TAG, "Block polygons done %i ms", millis() - blockTime);
-      blockTime = millis();
-
-      ////// Lines
-      for (Polyline line : mblock->polylines)
-      {
-        if (zoom > line.maxZoom)
-          continue;
-        if (!line.bbox.intersects(screen_bbox_mc))
-          continue;
-
-        p1x = -1;
-        for (int i = 0; i < line.points.size() - 1; i++)
-        { // TODO optimize
-          p1x = Maps::toScreenCoord(line.points[i].x, screen_center_mc.x);
-          p1y = Maps::toScreenCoord(line.points[i].y, screen_center_mc.y);
-          p2x = Maps::toScreenCoord(line.points[i + 1].x, screen_center_mc.x);
-          p2y = Maps::toScreenCoord(line.points[i + 1].y, screen_center_mc.y);
-          // map.drawWideLine(
-          //                     p1x, TILE_HEIGHT - p1y,
-          //                     p2x, TILE_HEIGHT - p2y,
-          //                     line.width / zoom ?: 1, line.color);
-          map.drawLine(p1x, Maps::tileHeight - p1y, p2x, Maps::tileHeight - p2y, line.color);
-        }
-      }
-      ESP_LOGI(TAG, "Block lines done %i ms", millis() - blockTime);
-    }
-    ESP_LOGI(TAG, "Total %i ms", millis() - totalTime);
-
-    // TODO: paint only in NAV mode
-    // map.fillTriangle(
-    //     TILE_WIDTH / 2 - 4, TILE_HEIGHT / 2 + 5,
-    //     TILE_WIDTH / 2 + 4, TILE_HEIGHT / 2 + 5,
-    //     TILE_WIDTH / 2, TILE_HEIGHT / 2 - 6,
-    //     RED);
-    ESP_LOGI(TAG, "Draw done! %i", millis());
-
-    MapBlock *firstBlock = memCache.blocks.front();
-    delete firstBlock;
-    memCache.blocks.erase(memCache.blocks.begin());
-
-    Maps::totalBounds.lat_min = Maps::mercatorY2lat(viewPort.bbox.min.y);
-    Maps::totalBounds.lat_max = Maps::mercatorY2lat(viewPort.bbox.max.y);
-    Maps::totalBounds.lon_min = Maps::mercatorX2lon(viewPort.bbox.min.x);
-    Maps::totalBounds.lon_max = Maps::mercatorX2lon(viewPort.bbox.max.x);
-
-    ESP_LOGI(TAG, "Total Bounds: Lat Min: %f, Lat Max: %f, Lon Min: %f, Lon Max: %f",
-          Maps::totalBounds.lat_min, Maps::totalBounds.lat_max, Maps::totalBounds.lon_min, Maps::totalBounds.lon_max);
-
-    if (Maps::isCoordInBounds(Maps::destLat, Maps::destLon, Maps::totalBounds))
-      Maps::coords2map(Maps::destLat, Maps::destLon, Maps::totalBounds, &(Maps::wptPosX), &(Maps::wptPosY));
-    else
-    {
-      Maps::wptPosX = -1;
-      Maps::wptPosY = -1;
-    }
-
-    for (size_t i = 1; i < trackData.size(); ++i)
-    {
-      if ( trackData[i-1].lon > Maps::totalBounds.lon_min && trackData[i-1].lon < Maps::totalBounds.lon_max &&
-           trackData[i-1].lat > Maps::totalBounds.lat_min && trackData[i-1].lat < Maps::totalBounds.lat_max &&
-           trackData[i].lon > Maps::totalBounds.lon_min && trackData[i].lon < Maps::totalBounds.lon_max &&
-           trackData[i].lat > Maps::totalBounds.lat_min && trackData[i].lat < Maps::totalBounds.lat_max )
-      {
-        uint16_t x, y, x2, y2;
-        Maps::coords2map(trackData[i-1].lat,trackData[i-1].lon,Maps::totalBounds, &x,&y);
-        Maps::coords2map(trackData[i].lat,trackData[i].lon,Maps::totalBounds, &x2,&y2);
-
-        map.drawWideLine(x,y,x2,y2,2,TFT_BLUE);                                                                         
-      }    
-    }
-  }
-  else
-  {
-    Maps::isMapFound = false;
-    map.fillScreen(TFT_BLACK);
-    Maps::showNoMap(map);
-    ESP_LOGE(TAG, "Map doesn't exist");
-  }
-}
-
-/**
- * @brief Get vector map Position from GPS position and check if is moved
- *
- * @param lat
- * @param lon
- */
-void Maps::getPosition(double lat, double lon)
-{
-  Coord pos;
-  pos.lat = lat;
-  pos.lng = lon;
-  if (abs(pos.lat - Maps::prevLat) > 0.00005 && abs(pos.lng - Maps::prevLon) > 0.00005)
-  {
-    Maps::point.x = Maps::lon2x(pos.lng);
-    Maps::point.y = Maps::lat2y(pos.lat);
-    Maps::prevLat = pos.lat;
-    Maps::prevLon = pos.lng;
-    Maps::isPosMoved = true;
-  }
-}
-
-// Common Private section
-
-/**
- * @brief Get min and max longitude and latitude from tile
- *
- * @param tileX -> tile X
- * @param tileY -> tile Y
- * @param zoom  -> zoom
- * @return tileBounds -> min and max longitude and latitude
+ * @brief Get geographic boundaries of a tile
+ * 
+ * @param tileX X Tile
+ * @param tileY Y Tile
+ * @param zoom Zoom level
+ * @return Maps::tileBounds structure
  */
 Maps::tileBounds Maps::getTileBounds(uint32_t tileX, uint32_t tileY, uint8_t zoom)
 {
-  tileBounds bounds;
-  bounds.lon_min = Maps::tilex2lon(tileX, zoom);
-  bounds.lat_min = Maps::tiley2lat(tileY + 1, zoom);
-  bounds.lon_max = Maps::tilex2lon(tileX + 1, zoom);
-  bounds.lat_max = Maps::tiley2lat(tileY, zoom);
-  return bounds;
+    tileBounds bounds;
+    bounds.lon_min = Maps::tilex2lon(tileX, zoom);
+    bounds.lat_min = Maps::tiley2lat(tileY + 1, zoom);
+    bounds.lon_max = Maps::tilex2lon(tileX + 1, zoom);
+    bounds.lat_max = Maps::tiley2lat(tileY, zoom);
+    return bounds;
 }
 
 /**
  * @brief Check if coordinates are in map bounds
- *
- * @param lat -> latitude
- * @param lon -> longitude
- * @param bound -> map bounds
- * @return true/false
+ * 
+ * @param lat Latitude
+ * @param lon Longitude
+ * @param bound Tile boundaries
+ * @return true if coordinates are in map bounds otherwise false
  */
-bool Maps::isCoordInBounds(double lat, double lon, tileBounds bound)
+bool Maps::isCoordInBounds(float lat, float lon, tileBounds bound)
 {
-  return (lat >= Maps::totalBounds.lat_min && lat <= Maps::totalBounds.lat_max && lon >= Maps::totalBounds.lon_min && lon <= Maps::totalBounds.lon_max);
+    if (lat < bound.lat_min)
+        return false;
+    if (lat > bound.lat_max)
+        return false;
+    if (lon < bound.lon_min)
+        return false;
+    if (lon > bound.lon_max)
+        return false;
+    return true;
 }
 
 /**
- * @brief Convert GPS Coordinates to screen position (with offsets)
- *
- * @param lon -> Longitude
- * @param lat -> Latitude
- * @param zoomLevel -> Zoom level
- * @param tileSize -> tile size
- * @return ScreenCoord -> Screen position
+ * @brief Convert GPS Coordinates to screen position
+ * 
+ * @param lon Longitude
+ * @param lat Latitude
+ * @param zoomLevel Zoom level
+ * @param tileSize Tile size
+ * @return Maps::ScreenCoord x,y screen position
  */
-Maps::ScreenCoord Maps::coord2ScreenPos(double lon, double lat, uint8_t zoomLevel, uint16_t tileSize)
+Maps::ScreenCoord Maps::coord2ScreenPos(float lon, float lat, uint8_t zoomLevel, uint16_t tileSize)
 {
-  ScreenCoord data;
-  data.posX = Maps::lon2posx(lon, zoomLevel, tileSize);
-  data.posY = Maps::lat2posy(lat, zoomLevel, tileSize);
-  return data;
+    ScreenCoord data;
+    data.posX = Maps::lon2posx(lon, zoomLevel, tileSize);
+    data.posY = Maps::lat2posy(lat, zoomLevel, tileSize);
+    return data;
 }
 
 /**
- * @brief Get position X,Y in render map for a coordinate
- *
- * @param lat -> latitude
- * @param lon -> longitude
- * @param bound -> map bounds
- * @param pixelX -> X position on map
- * @param pixelY -> Y position on map
+ * @brief Convert coordinates to map pixels
+ * 
+ * @param lat Latitude
+ * @param lon Longitude
+ * @param bound Tile boundaries
+ * @param pixelX X pixel
+ * @param pixelY Y pixel
  */
-void Maps::coords2map(double lat, double lon, tileBounds bound, uint16_t *pixelX, uint16_t *pixelY)
+void Maps::coords2map(float lat, float lon, const tileBounds& bound, uint16_t *pixelX, uint16_t *pixelY)
 {
-  double lon_ratio = (lon - bound.lon_min) / (bound.lon_max - bound.lon_min);
-  double lat_ratio = (bound.lat_max - lat) / (bound.lat_max - bound.lat_min);
-
-  *pixelX = (int)(lon_ratio * Maps::tileWidth);
-  *pixelY = (int)(lat_ratio * Maps::tileHeight);
+    float lon_ratio = (lon - bound.lon_min) / (bound.lon_max - bound.lon_min);
+    float lat_ratio = (bound.lat_max - lat) / (bound.lat_max - bound.lat_min);
+    *pixelX = (uint16_t)(lon_ratio * Maps::tileWidth);
+    *pixelY = (uint16_t)(lat_ratio * Maps::tileHeight);
 }
 
 /**
- * @brief Load No Map Image
- *
+ * @brief Initialize map sprites and variables
+ * 
+ * @param mapWidth Map width
+ * @param mapHeight Map height
  */
-void Maps::showNoMap(TFT_eSprite &map)
+void Maps::initMap(uint16_t mapWidth, uint16_t mapHeight)
 {
-  map.drawPngFile(noMapFile, (Maps::mapScrWidth / 2) - 50, (Maps::mapScrHeight / 2) - 50);
-  map.drawCenterString("NO MAP FOUND", (Maps::mapScrWidth / 2), (Maps::mapScrHeight >> 1) + 65, &fonts::DejaVu18);
-}
+    // Grid must cover the largest screen dimension with at least half a tile
+    // of scroll margin on each side; grows one tile at a time from the 3x3
+    // baseline instead of forcing extra tiles every board pays for.
+    const uint16_t maxScreenDim = std::max(mapHeight, mapWidth);
+    uint8_t neededGrid = 3;
+    while ((neededGrid * mapTileSize - maxScreenDim) / 2 < mapTileSize / 2)
+        neededGrid++;
+    Maps::tilesGrid = neededGrid;
+    Maps::tileWidth = neededGrid * mapTileSize;
+    Maps::tileHeight = neededGrid * mapTileSize;
 
-/**
- * @brief Draw map widgets
- *
- */
-void Maps::drawMapWidgets(MAP mapSettings)
-{
-  Maps::mapSprite.setTextColor(TFT_WHITE, TFT_WHITE);
-
-  uint16_t mapHeading = 0;
-#ifdef ENABLE_COMPASS
-  if (mapSettings.mapRotationComp)
-    mapHeading = compass.getHeading();
-  else
-    mapHeading = gps.gpsData.heading;
-#else
-  mapHeading = gps.gpsData.heading;
-#endif
-
-  if (mapSettings.showMapCompass)
-  {
-    Maps::mapSprite.fillRectAlpha(Maps::mapScrWidth - 48, 0, 48, 48, 95, TFT_BLACK);
-    if (mapSettings.compassRotation)
-      Maps::mapSprite.pushImageRotateZoom(Maps::mapScrWidth - 24, 24, 24, 24, 360 - mapHeading, 1, 1, 48, 48, (uint16_t *)mini_compass, TFT_BLACK);
-    else
-      Maps::mapSprite.pushImage(Maps::mapScrWidth - 48, 0, 48, 48, (uint16_t *)mini_compass, TFT_BLACK);
-  }
-
-  uint16_t mapHeight = 0;
-  if (mapSettings.mapFullScreen)
-    mapHeight = Maps::mapScrFull;
-  else
-    mapHeight = Maps::mapScrHeight;
-
-  uint8_t toolBarOffset = 0;
-  uint8_t toolBarSpace = 0;
-#ifdef LARGE_SCREEN
-  toolBarOffset = 100;
-  toolBarSpace = 60;
-#endif
-#ifndef LARGE_SCREEN
-  toolBarOffset = 80;
-  toolBarSpace = 50;
-#endif
-
-  if (showMapToolBar)
-  {
-    if (mapSettings.mapFullScreen)
-      Maps::mapSprite.pushImage(10, mapHeight - toolBarOffset, 48, 48, (uint16_t *)collapse, TFT_BLACK);
-    else
-      Maps::mapSprite.pushImage(10, mapHeight - toolBarOffset, 48, 48, (uint16_t *)expand, TFT_BLACK);
-
-      // Maps::mapSprite.fillRectAlpha(10, mapHeight - toolBarOffset, 48, 48, 50, TFT_BLACK);
-
-    Maps::mapSprite.pushImage(10, mapHeight - (toolBarOffset + toolBarSpace), 48, 48, (uint16_t *)zoomout, TFT_BLACK);
-    // Maps::mapSprite.fillRectAlpha(10, mapHeight - (toolBarOffset + toolBarSpace), 48, 48, 50, TFT_BLACK);
-
-    Maps::mapSprite.pushImage(10, mapHeight - (toolBarOffset + (2 * toolBarSpace)), 48, 48, (uint16_t *)zoomin, TFT_BLACK);
-    // Maps::mapSprite.fillRectAlpha(10, mapHeight - (toolBarOffset + (2 * toolBarSpace)), 48, 48, 50, TFT_BLACK);
-
-    // if (!mapSettings.vectorMap)
-    // {
-    //   Maps::mapSprite.pushImage(tft.width() - 58, mapHeight - toolBarOffset, 48, 48, (uint16_t *)move, TFT_BLACK);
-    // }
-  }
-
-  Maps::mapSprite.fillRectAlpha(0, 0, 50, 32, 95, TFT_BLACK);
-  Maps::mapSprite.pushImage(0, 4, 24, 24, (uint16_t *)zoom_ico, TFT_BLACK);
-  Maps::mapSprite.drawNumber(zoom, 26, 8, &fonts::FreeSansBold9pt7b);
-
-  if (mapSettings.showMapSpeed)
-  {
-    Maps::mapSprite.fillRectAlpha(0, mapHeight - 32, 70, 32, 95, TFT_BLACK);
-    Maps::mapSprite.pushImage(0, mapHeight - 28, 24, 24, (uint16_t *)speed_ico, TFT_BLACK);
-    Maps::mapSprite.drawNumber(gps.gpsData.speed, 26, mapHeight - 24, &fonts::FreeSansBold9pt7b);
-  }
-
-  if (!mapSettings.vectorMap)
-    if (mapSettings.showMapScale)
+    initResources();
+    Maps::mapScrHeight = mapHeight;
+    Maps::mapScrWidth = mapWidth;
+    // focalLength was tuned for ICENAV_BOARD's viewport (320x480 panel, minus
+    // the status bar). Scaling it by height keeps the ground X/Y aspect
+    // ratio consistent on screens with a different width/height ratio (4.3").
+    constexpr float referenceHeight = 480.0f - statusBarHeight;
+    Maps::focalLength = 300.0f * (static_cast<float>(mapHeight) / referenceHeight);
+    Maps::tiltCos = cosf(Maps::mapTilt * (static_cast<float>(M_PI) / 180.0f));
+    Maps::mapTempSprite.createSprite(Maps::tileWidth, Maps::tileHeight);
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
     {
-      Maps::mapSprite.fillRectAlpha(Maps::mapScrWidth - 70, mapHeight - 32, 70, Maps::mapScrWidth - 75, 95, TFT_BLACK);
-      Maps::mapSprite.setTextSize(1);
-      Maps::mapSprite.drawFastHLine(Maps::mapScrWidth - 65, mapHeight - 14, 60);
-      Maps::mapSprite.drawFastVLine(Maps::mapScrWidth - 65, mapHeight - 19, 10);
-      Maps::mapSprite.drawFastVLine(Maps::mapScrWidth - 5, mapHeight - 19, 10);
-      Maps::mapSprite.drawCenterString(map_scale[zoom], Maps::mapScrWidth - 35, mapHeight - 24);
+        // Two aligned PSRAM buffers so the incremental scroll can be done as an
+        // out-of-place PPA SRM copy followed by a buffer swap (see scrollVectorSprite).
+        const size_t bufSize = Maps::tileWidth * Maps::tileHeight * 2;
+        uint8_t* bufA = static_cast<uint8_t*>(heap_caps_aligned_alloc(128, bufSize, MALLOC_CAP_SPIRAM));
+        if (bufA)
+        {
+            Maps::mapTempSprite.setBuffer(bufA, Maps::tileWidth, Maps::tileHeight);
+            if (Maps::mapTempBufs[0] && Maps::mapTempBufs[0] != bufA)
+                heap_caps_free(Maps::mapTempBufs[0]);
+            Maps::mapTempBufs[0] = bufA;
+            uint8_t* bufB = static_cast<uint8_t*>(heap_caps_aligned_alloc(128, bufSize, MALLOC_CAP_SPIRAM));
+            if (Maps::mapTempBufs[1] && Maps::mapTempBufs[1] != bufB)
+                heap_caps_free(Maps::mapTempBufs[1]);
+            Maps::mapTempBufs[1] = bufB;
+        }
     }
+#endif
+    // LGFX scroll() fills the vacated band with the sprite base color (map background).
+    Maps::mapTempSprite.setBaseColor(mapBackgroundColor);
+    Maps::mapSprite.createSprite(mapWidth, mapHeight);
+    Maps::mapBuffer = Maps::mapSprite.getBuffer();
+    Maps::oldMapTile = {};
+    Maps::currentMapTile = {};
+    Maps::navArrowPosition = {0, 0};
+    Maps::totalBounds = {90.0f, -90.0f, 180.0f, -180.0f};
 }
 
 /**
- * @brief Set center coordinates of viewport
- *
- * @param pcenter
+ * @brief Load the VLW map font once into PSRAM to avoid per-glyph file access
  */
-void Maps::ViewPort::setCenter(Point32 pcenter)
+void Maps::loadMapFont()
 {
-  center = pcenter;
-  bbox.min.x = pcenter.x - Maps::tileWidth * zoom / 2;
-  bbox.min.y = pcenter.y - Maps::tileHeight * zoom / 2;
-  bbox.max.x = pcenter.x + Maps::tileWidth * zoom / 2;
-  bbox.max.y = pcenter.y + Maps::tileHeight * zoom / 2;
+    if (Maps::fontData)
+    {
+        return;
+    }
+    FILE* fontFile = std::fopen("/spiffs/font/font.vlw", "rb");
+    if (!fontFile)
+    {
+        return;
+    }
+    std::fseek(fontFile, 0, SEEK_END);
+    long fileSize = std::ftell(fontFile);
+    std::fseek(fontFile, 0, SEEK_SET);
+    uint8_t* buffer = nullptr;
+    if (fileSize > 0)
+    {
+        buffer = static_cast<uint8_t*>(heap_caps_malloc(static_cast<size_t>(fileSize), MALLOC_CAP_SPIRAM));
+    }
+    if (!buffer)
+    {
+        std::fclose(fontFile);
+        return;
+    }
+    size_t readBytes = std::fread(buffer, 1, static_cast<size_t>(fileSize), fontFile);
+    std::fclose(fontFile);
+    if (readBytes != static_cast<size_t>(fileSize))
+    {
+        heap_caps_free(buffer);
+        return;
+    }
+    Maps::fontData = buffer;
+    Maps::mapTempSprite.loadFont(Maps::fontData);
 }
 
-// Public section
-
 /**
- * @brief Init map size
- *
- * @param mapHeight  -> Screen map size height
- * @param mapWidth   -> Screen map size width
- * @param mapFull    -> Full Screen map size
- */
-void Maps::initMap(uint16_t mapHeight, uint16_t mapWidth, uint16_t mapFull)
-{
-  Maps::mapScrHeight = mapHeight;
-  Maps::mapScrWidth = mapWidth;
-  Maps::mapScrFull = mapFull;
-
-  // Reserve PSRAM for buffer map
-  Maps::mapTempSprite.deleteSprite();
-  Maps::mapTempSprite.createSprite(tileHeight, tileWidth);
-
-  Maps::oldMapTile = {};     // Old Map tile coordinates and zoom
-  Maps::currentMapTile = {}; // Current Map tile coordinates and zoom
-  Maps::roundMapTile = {};    // Boundaries Map tiles
-  Maps::navArrowPosition = {0, 0};              // Map Arrow position
-
-  Maps::totalBounds = {90.0, -90.0, 180.0, -180.0};
-}
-
-/**
- * @brief Delete map screen and release PSRAM
- *
+ * @brief Delete map sprites
  */
 void Maps::deleteMapScrSprites()
 {
-  Maps::arrowSprite.deleteSprite();
-  Maps::mapSprite.deleteSprite();
+    VectMapReader::closePack();
 }
 
 /**
- * @brief Create map screen 
- *
+ * @brief Reassign map buffer pointer
  */
 void Maps::createMapScrSprites()
 {
-  // Map Sprite
-  if (!mapSet.mapFullScreen)
-    Maps::mapSprite.createSprite(Maps::mapScrWidth, Maps::mapScrHeight);
-  else
-    Maps::mapSprite.createSprite(Maps::mapScrWidth, Maps::mapScrFull);
-  // Arrow Sprite
-  Maps::arrowSprite.createSprite(16, 16);
-  Maps::arrowSprite.setColorDepth(16);
-  Maps::arrowSprite.pushImage(0, 0, 16, 16, (uint16_t *)navigation);
+    Maps::mapBuffer = Maps::mapSprite.getBuffer();
 }
 
 /**
- * @brief Generate render map
+ * @brief Latitude and longitude bounds of the grid the current pass renders into.
  *
- * @param zoom -> Zoom Level
+ * @details Built from the tile bounds of the two opposite grid corners, the same way the
+ *          non-vector path derives its overall bounds. Kept in geographic space on purpose: the
+ *          pixel space of latLonToPixel() is an int16_t, so a point far from the grid origin wraps
+ *          and cannot be used to reject work.
+ *
+ * @param[out] bounds Geographic bounds of the grid.
+ * @return True when the bounds are usable, false when the grid is not set up yet.
  */
-void Maps::generateRenderMap(uint8_t zoom)
+bool Maps::trackViewBounds(tileBounds& bounds)
 {
-  Maps::mapTileSize = Maps::renderMapTileSize;
-  Maps::zoomLevel = zoom;
+    if (tilesGrid < 1)
+        return false;
+    const tileBounds firstBounds = getTileBounds((uint32_t)mapTlX, (uint32_t)mapTlY, vectorZoom);
+    const tileBounds lastBounds = getTileBounds((uint32_t)(mapTlX + tilesGrid - 1),
+                                                (uint32_t)(mapTlY + tilesGrid - 1),
+                                                vectorZoom);
+    bounds.lat_min = fminf(firstBounds.lat_min, lastBounds.lat_min);
+    bounds.lat_max = fmaxf(firstBounds.lat_max, lastBounds.lat_max);
+    bounds.lon_min = fminf(firstBounds.lon_min, lastBounds.lon_min);
+    bounds.lon_max = fmaxf(firstBounds.lon_max, lastBounds.lon_max);
+    return bounds.lat_min <= bounds.lat_max && bounds.lon_min <= bounds.lon_max;
+}
 
-  bool foundRoundMap = false;
-  bool missingMap = false;
+static void drawThickLineRaw(uint16_t* buf, uint32_t stride, int16_t x0, int16_t y0,
+                             int16_t x1, int16_t y1, uint8_t width, uint16_t rawColor,
+                             int16_t w, int16_t h);
 
+/**
+ * @brief Draw current track on map
+ *
+ * @details Walks the spatial index and skips the segments whose geographic bounds fall outside
+ *          the grid, so only the points that can reach the sprite are projected. The comparison
+ *          is done in geographic space because the pixel space of latLonToPixel() is an int16_t
+ *          that wraps for points far from the grid origin. Which segments survive is the same set
+ *          the per-point test would have accepted, and that test is unchanged, so what gets drawn
+ *          is identical to drawing the whole track. Falls back to a single span covering the whole
+ *          track when no index or no grid bounds are available.
+ *
+ * @param map Target sprite.
+ */
+void Maps::drawTrack(MapCanvas& map)
+{
+    if (navCtx.trackData.size() < 2)
+        return;
 
-  if (Maps::followGps)
-    Maps::currentMapTile = Maps::getMapTile(gps.gpsData.longitude, gps.gpsData.latitude, Maps::zoomLevel, 0, 0);
-  else
-    Maps::currentMapTile = Maps::getMapTile(Maps::currentMapTile.lon, Maps::currentMapTile.lat, Maps::zoomLevel, 0, 0);
+    tileBounds viewBounds;
+    const bool haveBounds = trackViewBounds(viewBounds);
 
-  // Detects if tile changes from actual GPS position
-  if (strcmp(Maps::currentMapTile.file, Maps::oldMapTile.file) != 0 || Maps::currentMapTile.zoom != Maps::oldMapTile.zoom ||
-      Maps::currentMapTile.tilex != Maps::oldMapTile.tilex || Maps::currentMapTile.tiley != Maps::oldMapTile.tiley)
-  { 
-    Maps::isMapFound = Maps::mapTempSprite.drawPngFile(Maps::currentMapTile.file, Maps::mapTileSize, Maps::mapTileSize);
-    
-    if (!Maps::isMapFound)
+    uint16_t* const trackBuf = static_cast<uint16_t*>(map.getBuffer());
+    const uint32_t trackStride = trackBuf ? (uint32_t)(map.bufferLength() / (tileHeight * 2)) : 0;
+    const uint16_t trackColor = (uint16_t)((0x6298u >> 8) | (0x6298u << 8));
+    const int16_t trackW = (int16_t)tileWidth;
+    const int16_t trackH = (int16_t)tileHeight;
+
+    const int lastIdx = (int)navCtx.trackData.size() - 1;
+    TrackSegment wholeTrack;
+    const TrackSegment* segments = navCtx.trackIndex.data();
+    size_t segmentCount = navCtx.trackIndex.size();
+    if (segmentCount == 0)
     {
-      ESP_LOGE(TAG, "No Map Found!");
-      Maps::isMapFound = false;
-      Maps::oldMapTile = Maps::currentMapTile;
-      strcpy(Maps::oldMapTile.file,Maps::currentMapTile.file);
-      Maps::mapTempSprite.fillScreen(TFT_BLACK);
-      Maps::showNoMap(Maps::mapTempSprite);
+        wholeTrack.startIdx = 0;
+        wholeTrack.endIdx = lastIdx;
+        segments = &wholeTrack;
+        segmentCount = 1;
     }
-    else
+
+    const uint32_t linePxStart = linePx;
+    for (size_t s = 0; s < segmentCount; s++)
     {
-      Maps::oldMapTile = Maps::currentMapTile;
-      strcpy(Maps::oldMapTile.file,Maps::currentMapTile.file);
+        const TrackSegment& seg = segments[s];
+        if (seg.endIdx < 1)
+            continue;
+        if (haveBounds && segmentCount > 1 &&
+            (seg.maxLat < viewBounds.lat_min || seg.minLat > viewBounds.lat_max ||
+             seg.maxLon < viewBounds.lon_min || seg.minLon > viewBounds.lon_max))
+            continue;
 
-      Maps::totalBounds = Maps::getTileBounds(Maps::currentMapTile.tilex, Maps::currentMapTile.tiley, Maps::zoomLevel);
-
-      int8_t startX = -1;
-      int8_t startY = -1;
-
-      for (int8_t y = startX; y <= startX + 2 ; y++)
-      {
-        for (int8_t x = startY; x <= startY + 2; x++)
-        {         
-
-          if (x == 0 && y == 0)
-            continue;// Skip Center Tile
-
-          Maps::roundMapTile = getMapTile(Maps::currentMapTile.lon, Maps::currentMapTile.lat, Maps::zoomLevel, x, y);
-
-          foundRoundMap = Maps::mapTempSprite.drawPngFile(Maps::roundMapTile.file, (x - startX) * Maps::mapTileSize, (y - startY) * Maps::mapTileSize);
-          if (!foundRoundMap)
-          {
-            Maps::mapTempSprite.fillRect((x - startX) * Maps::mapTileSize, (y - startY) * Maps::mapTileSize, Maps::mapTileSize, Maps::mapTileSize, TFT_BLACK);
-            Maps::mapTempSprite.drawPngFile(noMapFile, ((x - startX) * Maps::mapTileSize) + (Maps::mapTileSize / 2) - 50, ((y - startY) * Maps::mapTileSize) + (Maps::mapTileSize / 2) - 50);
-            missingMap = true;
-          }
-          else
-          {
-            tileBounds currentBounds = Maps::getTileBounds(Maps::roundMapTile.tilex, Maps::roundMapTile.tiley, Maps::zoomLevel);
-
-            if (currentBounds.lat_min < Maps::totalBounds.lat_min)
-              Maps::totalBounds.lat_min = currentBounds.lat_min;
-            if (currentBounds.lat_max > Maps::totalBounds.lat_max)
-              Maps::totalBounds.lat_max = currentBounds.lat_max;
-            if (currentBounds.lon_min < Maps::totalBounds.lon_min)
-              Maps::totalBounds.lon_min = currentBounds.lon_min;
-            if (currentBounds.lon_max > Maps::totalBounds.lon_max)
-              Maps::totalBounds.lon_max = currentBounds.lon_max;
-          }
-        }
-      }
-
-      if (!missingMap)
-      {
-        if (Maps::isCoordInBounds(Maps::destLat, Maps::destLon, Maps::totalBounds))
-          Maps::coords2map(Maps::destLat, Maps::destLon, Maps::totalBounds, &(Maps::wptPosX), &(Maps::wptPosY));
-      }
-      else
-      {
-        Maps::wptPosX = -1;
-        Maps::wptPosY = -1;
-      }
-
-      Maps::redrawMap = true;
-
-      for (size_t i = 1; i < trackData.size(); i++)
-      {
-        if ( trackData[i-1].lon > Maps::totalBounds.lon_min && trackData[i-1].lon < Maps::totalBounds.lon_max &&
-             trackData[i-1].lat > Maps::totalBounds.lat_min && trackData[i-1].lat < Maps::totalBounds.lat_max &&
-             trackData[i].lon > Maps::totalBounds.lon_min && trackData[i].lon < Maps::totalBounds.lon_max &&
-             trackData[i].lat > Maps::totalBounds.lat_min && trackData[i].lat < Maps::totalBounds.lat_max )
+        const int firstIdx = seg.startIdx > 0 ? seg.startIdx - 1 : 0;
+        int16_t prevX;
+        int16_t prevY;
+        latLonToPixel(navCtx.trackData[firstIdx].lat, navCtx.trackData[firstIdx].lon, prevX, prevY);
+        const int endIdx = seg.endIdx < lastIdx ? seg.endIdx : lastIdx;
+        for (int i = firstIdx + 1; i <= endIdx; i++)
         {
-          uint16_t x, y, x2, y2;
-          Maps::coords2map(trackData[i-1].lat,trackData[i-1].lon,Maps::totalBounds, &x,&y);
-          Maps::coords2map(trackData[i].lat,trackData[i].lon,Maps::totalBounds, &x2,&y2);
-
-          Maps::mapTempSprite.drawWideLine(x,y,x2,y2,2,TFT_BLUE);                                                                         
-        }    
-      }
+            int16_t curX;
+            int16_t curY;
+            latLonToPixel(navCtx.trackData[i].lat, navCtx.trackData[i].lon, curX, curY);
+            if ((prevX >= 0 && prevX < tileWidth && prevY >= 0 && prevY < tileHeight) ||
+                (curX >= 0 && curX < tileWidth && curY >= 0 && curY < tileHeight))
+            {
+                if (trackBuf)
+                    drawThickLineRaw(trackBuf, trackStride, prevX, prevY, curX, curY, 7, trackColor, trackW, trackH);
+                else
+                    map.drawWideLine(prevX, prevY, curX, curY, 7, 0x6298);
+            }
+            prevX = curX;
+            prevY = curY;
+        }
     }
-  }
+    const uint32_t trackPxDelta = linePx - linePxStart;
+    trkPx += trackPxDelta;
+    linePx -= trackPxDelta;
 }
 
 /**
- * @brief Generate vector map
+ * @brief Draw the waypoint marker onto the grid sprite.
  *
- * @param zoom -> Zoom Level
+ * @details Stamps the marker in grid space (same coordinate frame as drawTrack) so it travels
+ *          with the grid during scroll and rotation, instead of being re-stamped every frame in
+ *          displayMap(). Drawn only when a waypoint is set and its grid position is in range.
+ *
+ * @param map Target sprite.
  */
-void Maps::generateVectorMap(uint8_t zoom)
+void Maps::drawWaypoint(MapCanvas& map)
 {
-  Maps::getPosition(gps.gpsData.latitude, gps.gpsData.longitude);
-  if (Maps::isPosMoved)
-  {
-    Maps::mapTileSize = Maps::vectorMapTileSize;
-    Maps::zoomLevel = zoom;
-    Maps::viewPort.setCenter(Maps::point);
-    Maps::getMapBlocks(Maps::viewPort.bbox, Maps::memCache);
-    Maps::readVectorMap(Maps::viewPort, Maps::memCache, Maps::mapTempSprite, zoom);
-    Maps::isPosMoved = false;
-  }
+    if (!hasWaypoint)
+        return;
+    if (wptPosX >= tileWidth || wptPosY >= tileHeight)
+        return;
+    map.pushImage(wptPosX - 8, wptPosY - 8, 16, 16, (uint16_t *)waypoint, TFT_BLACK);
 }
 
 /**
- * @brief Display Map
- *
+ * @brief Request track redraw
  */
-void Maps::displayMap()
+void Maps::redrawTrack()
 {
-  if (!mapSet.mapFullScreen)
-    Maps::mapSprite.pushSprite(0, 27);
-  else
-    Maps::mapSprite.pushSprite(0, 0);
+    vectorNeedsRender = true;
+}
 
-  if (Maps::isMapFound)
-  {
-    uint16_t mapHeading = 0;
-#ifdef ENABLE_COMPASS
+/**
+ * @brief Loads a single PNG tile into the map sprite and updates totalBounds.
+ *
+ * @param tlX Top-left tile X index of the grid.
+ * @param tlY Top-left tile Y index of the grid.
+ * @param gx Grid column offset (0-based).
+ * @param gy Grid row offset (0-based).
+ * @param centerTileIdxX Expected center tile X index.
+ * @param centerTileIdxY Expected center tile Y index.
+ * @param zoom Current zoom level.
+ * @param centerFound Set to true if this tile is the center tile.
+ * @return True if the PNG was loaded successfully.
+ */
+bool Maps::loadPngTileIntoSprite(int32_t tlX, int32_t tlY, int gx, int gy,
+                                  uint32_t centerTileIdxX, uint32_t centerTileIdxY,
+                                  uint8_t zoom, bool& centerFound)
+{
+    uint32_t tx = (uint32_t)(tlX + gx);
+    uint32_t ty = (uint32_t)(tlY + gy);
+    int16_t sx = (int16_t)(gx * mapTileSize);
+    int16_t sy = (int16_t)(gy * mapTileSize);
+    if (tryApplyStagedPng(tx, ty, zoom, sx, sy, mapTempSprite))
+    {
+        if (tx == centerTileIdxX && ty == centerTileIdxY)
+            centerFound = true;
+        const tileBounds currentBounds = getTileBounds(tx, ty, zoom);
+        if (currentBounds.lat_min < totalBounds.lat_min)
+            totalBounds.lat_min = currentBounds.lat_min;
+        if (currentBounds.lat_max > totalBounds.lat_max)
+            totalBounds.lat_max = currentBounds.lat_max;
+        if (currentBounds.lon_min < totalBounds.lon_min)
+            totalBounds.lon_min = currentBounds.lon_min;
+        if (currentBounds.lon_max > totalBounds.lon_max)
+            totalBounds.lon_max = currentBounds.lon_max;
+        return true;
+    }
+    char tilePath[128];
+    snprintf(tilePath, sizeof(tilePath), mapRenderFolder, zoom, tx, ty);
+    if (mapTempSprite.drawPngFile(tilePath, sx, sy))
+    {
+        if (tx == centerTileIdxX && ty == centerTileIdxY)
+            centerFound = true;
+        const tileBounds currentBounds = getTileBounds(tx, ty, zoom);
+        if (currentBounds.lat_min < totalBounds.lat_min)
+            totalBounds.lat_min = currentBounds.lat_min;
+        if (currentBounds.lat_max > totalBounds.lat_max)
+            totalBounds.lat_max = currentBounds.lat_max;
+        if (currentBounds.lon_min < totalBounds.lon_min)
+            totalBounds.lon_min = currentBounds.lon_min;
+        if (currentBounds.lon_max > totalBounds.lon_max)
+            totalBounds.lon_max = currentBounds.lon_max;
+        return true;
+    }
+    mapTempSprite.fillRect(sx, sy, mapTileSize, mapTileSize, TFT_BLACK);
+    mapTempSprite.drawPngFile(noMapFile, sx + mapTileSize / 2 - 50, sy + mapTileSize / 2 - 50);
+    return false;
+}
 
-    if (mapSet.mapRotationComp)
-      mapHeading = compass.getHeading();
+/**
+ * @brief Geographic point currently at the screen center.
+ *
+ * @details Pan stores the center tile index plus a pixel offset. The viewed point is that
+ *          tile origin shifted by the offset that places the screen center, not the tile corner.
+ *
+ * @param lat Output latitude in degrees.
+ * @param lon Output longitude in degrees.
+ */
+void Maps::viewCenterLatLon(float& lat, float& lon) const
+{
+    const int32_t gridOffset = (int32_t)(tilesGrid / 2);
+    const int32_t relX = (int32_t)tileWidth / 2 - gridOffset * (int32_t)mapTileSize + (int32_t)offsetX;
+    const int32_t relY = (int32_t)tileHeight / 2 - gridOffset * (int32_t)mapTileSize + (int32_t)offsetY;
+    const double scale = (double)mapTileSize * (double)(1u << zoomLevel);
+    double worldX = (double)currentMapTile.tilex * (double)mapTileSize + (double)relX;
+    double worldY = (double)currentMapTile.tiley * (double)mapTileSize + (double)relY;
+    if (worldX < 0.0)
+        worldX = 0.0;
+    if (worldY < 0.0)
+        worldY = 0.0;
+    if (worldX > scale - 1.0)
+        worldX = scale - 1.0;
+    if (worldY > scale - 1.0)
+        worldY = scale - 1.0;
+
+    lon = (float)(worldX / scale * 360.0 - 180.0);
+    const double tileYf = worldY / (double)mapTileSize;
+    const double n = M_PI * (1.0 - 2.0 * tileYf / (double)(1u << zoomLevel));
+    lat = (float)(180.0 / M_PI * atan(sinh(n)));
+}
+
+/**
+ * @brief Keep a geographic point on the screen center after a zoom change.
+ *
+ * @details Chooses the center tile that contains the point and the pixel offset that puts
+ *          it on the screen center. One tile step pulls an offset that would crop outside
+ *          the sprite back into the scroll margin. lat/lon are then the northwest corner of
+ *          that tile so later grid rebuilds keep the same center index.
+ *
+ * @param lat Latitude that must stay at the screen center.
+ * @param lon Longitude that must stay at the screen center.
+ */
+void Maps::anchorOffsetAt(float lat, float lon)
+{
+    const int32_t gridOffset = (int32_t)(tilesGrid / 2);
+    const int32_t centerInTileX = (int32_t)tileWidth / 2 - gridOffset * (int32_t)mapTileSize;
+    const int32_t centerInTileY = (int32_t)tileHeight / 2 - gridOffset * (int32_t)mapTileSize;
+    int32_t tileX = (int32_t)currentMapTile.tilex;
+    int32_t tileY = (int32_t)currentMapTile.tiley;
+    int32_t offX = (int32_t)lon2posx(lon, zoomLevel, mapTileSize) - centerInTileX;
+    int32_t offY = (int32_t)lat2posy(lat, zoomLevel, mapTileSize) - centerInTileY;
+    const int32_t limitX = ((int32_t)tileWidth - (int32_t)mapScrWidth) / 2;
+    const int32_t limitY = ((int32_t)tileHeight - (int32_t)mapScrHeight) / 2;
+    const int32_t maxTile = (int32_t)(1u << zoomLevel) - 1;
+
+    if (offX > limitX && tileX < maxTile)
+    {
+        tileX++;
+        offX -= (int32_t)mapTileSize;
+    }
+    else if (offX < -limitX && tileX > 0)
+    {
+        tileX--;
+        offX += (int32_t)mapTileSize;
+    }
+    if (offY > limitY && tileY < maxTile)
+    {
+        tileY++;
+        offY -= (int32_t)mapTileSize;
+    }
+    else if (offY < -limitY && tileY > 0)
+    {
+        tileY--;
+        offY += (int32_t)mapTileSize;
+    }
+
+    if (offX > limitX)
+        offX = limitX;
+    if (offX < -limitX)
+        offX = -limitX;
+    if (offY > limitY)
+        offY = limitY;
+    if (offY < -limitY)
+        offY = -limitY;
+
+    currentMapTile.tilex = (uint32_t)tileX;
+    currentMapTile.tiley = (uint32_t)tileY;
+    currentMapTile.lon = tilex2lon(currentMapTile.tilex, zoomLevel);
+    currentMapTile.lat = tiley2lat(currentMapTile.tiley, zoomLevel);
+    offsetX = displayOffsetX = (int16_t)offX;
+    offsetY = displayOffsetY = (int16_t)offY;
+}
+
+/**
+ * @brief Generate the map grid
+ *
+ * @param zoom Zoom level
+ */
+void Maps::generateMap(uint8_t zoom)
+{
+    const bool zoomLevelChanged = zoom != Maps::zoomLevel;
+
+    if (zoomLevelChanged && !Maps::followGps)
+    {
+        // Rebuild around the point on screen. The tile corner plus a cleared offset
+        // lands somewhere else inside the previous tile, which is the zoom-button jump.
+        float viewLat = 0.0f;
+        float viewLon = 0.0f;
+        viewCenterLatLon(viewLat, viewLon);
+        Maps::zoomLevel = zoom;
+        Maps::currentMapTile.zoom = zoom;
+        Maps::currentMapTile.lat = viewLat;
+        Maps::currentMapTile.lon = viewLon;
+        Maps::currentMapTile.tilex = Maps::lon2tilex(viewLon, zoom);
+        Maps::currentMapTile.tiley = Maps::lat2tiley(viewLat, zoom);
+        resetScrollState();
+        anchorOffsetAt(viewLat, viewLon);
+    }
     else
-      mapHeading = gps.gpsData.heading;
+    {
+        // Pan updates the tile indices only; the geographic center is derived here.
+        Maps::currentMapTile.lon = Maps::tilex2lon(Maps::currentMapTile.tilex, Maps::currentMapTile.zoom);
+        Maps::currentMapTile.lat = Maps::tiley2lat(Maps::currentMapTile.tiley, Maps::currentMapTile.zoom);
+
+        if (zoomLevelChanged)
+        {
+            Maps::zoomLevel = zoom;
+            Maps::currentMapTile.zoom = zoom;
+            Maps::currentMapTile.tilex = Maps::lon2tilex(Maps::currentMapTile.lon, zoom);
+            Maps::currentMapTile.tiley = Maps::lat2tiley(Maps::currentMapTile.lat, zoom);
+            resetScrollState();
+        }
+    }
+
+    const Gps::GpsSnapshot gpsSnap = gps.getSnapshot();
+    const float baseLat = Maps::followGps ? gpsSnap.latitude : Maps::currentMapTile.lat;
+    const float baseLon = Maps::followGps ? gpsSnap.longitude : Maps::currentMapTile.lon;
+
+    if (mapSet.vectorMap)
+    {
+        const uint32_t centerTileIdxX = lon2tilex(baseLon, zoom);
+        const uint32_t centerTileIdxY = lat2tiley(baseLat, zoom);
+        const int8_t gridOffset = tilesGrid / 2;
+        const int32_t currentTlX = (int32_t)centerTileIdxX - gridOffset;
+        const int32_t currentTlY = (int32_t)centerTileIdxY - gridOffset;
+        bool zoomChanged = (zoom != vectorZoom);
+        bool tileChanged = (currentTlX != (int32_t)mapTlX || currentTlY != (int32_t)mapTlY);
+
+        if (zoomChanged)
+            vectorNeedsRender = true;
+
+        if (vectorDeferred && !zoomChanged && !vectorNeedsRender)
+            return;
+        // A zoom change has to replace the grid. An in-flight border render is for the
+        // previous level, so let the viewport rebuild below discard it.
+        if (vectorPending && !zoomChanged)
+            return;
+
+        if (!zoomChanged && !tileChanged && !vectorNeedsRender &&
+            pendingTiles.empty() && vectorSteps.empty())
+            return;
+
+        if (pendingTiles.size() > (tilesGrid * tilesGrid))
+            return;
+
+        if (renderVectorViewport(baseLat, baseLon, zoom, Maps::mapTempSprite))
+        {
+            Maps::isMapFound = true;
+            vectorZoom = zoom;
+            vectorNeedsRender = false;
+            latLonToPixel(destLat, destLon, (int16_t&)wptPosX, (int16_t&)wptPosY);
+        }
+        Maps::redrawMap = true;
+        return;
+    }
+
+    const uint32_t centerTileIdxX = lon2tilex(baseLon, zoom);
+    const uint32_t centerTileIdxY = lat2tiley(baseLat, zoom);
+
+    if (centerTileIdxX != Maps::oldMapTile.tilex || centerTileIdxY != Maps::oldMapTile.tiley || zoom != Maps::oldMapTile.zoom)
+    {
+        Maps::oldMapTile.tilex = centerTileIdxX;
+        Maps::oldMapTile.tiley = centerTileIdxY;
+        Maps::oldMapTile.zoom = zoom;
+        const int8_t gridOffset = tilesGrid / 2;
+        const int32_t tlX = (int32_t)centerTileIdxX - gridOffset;
+        const int32_t tlY = (int32_t)centerTileIdxY - gridOffset;
+        mapTlX = (float)tlX;
+        mapTlY = (float)tlY;
+        vectorZoom = zoom;
+        Maps::isMapFound = true;
+        Maps::redrawMap = true;
+        if (xSemaphoreTakeRecursive(mapMutex, pdMS_TO_TICKS(200)) == pdTRUE)
+        {
+            pendingTiles.clear();
+            vectorSteps.clear();
+            pendingTilesNotEmpty = false;
+            enqueueTileGrid(centerTileIdxX, centerTileIdxY, TILE_PNG);
+            xSemaphoreGiveRecursive(mapMutex);
+        }
+    }
+}
+
+/**
+ * @brief Request an asynchronous map regeneration.
+ *
+ * @details Non-blocking alternative to generateMap() for the GUI thread: the
+ *          request is consumed by the render task under its own mutex hold,
+ *          so the GUI never blocks on mapMutex during a full grid reset and
+ *          the request is never dropped by a mutex timeout.
+ *
+ * @param zoom Zoom level to generate.
+ */
+void Maps::requestGenerate(uint8_t zoom)
+{
+    mapGenerateZoom = zoom;
+    mapGeneratePending = true;
+}
+
+/**
+ * @brief Background task for map rendering.
+ *
+ * @details Renders full PNG/vector grids and consumes queued vector border steps without rebuilding
+ *          the complete grid for each coalesced axial crossing. Also consumes generate requests
+ *          and, on ESP32-S3, the map composition (composeMap) when the view changed without new
+ *          tiles, gated by the MAP_EVENT_FREE handshake so the GUI can display the previous frame
+ *          first.
+ *
+ * @param pvParameters Pointer to the Maps instance passed to the FreeRTOS task.
+ */
+void Maps::mapRenderTask(void* pvParameters)
+{
+    Maps* instance = static_cast<Maps*>(pvParameters);
+    uint8_t lastZoom = 0;
+
+    while (1)
+    {
+        if (!instance->pendingTiles.empty() || !instance->vectorSteps.empty() || instance->mapGeneratePending || instance->mapComposePending)
+        {
+            if (xSemaphoreTakeRecursive(instance->mapMutex, pdMS_TO_TICKS(200)) == pdTRUE)
+            {
+                if (instance->mapTempSprite.getBuffer() == nullptr)
+                {
+                    xSemaphoreGiveRecursive(instance->mapMutex);
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    continue;
+                }
+                if (instance->mapGeneratePending)
+                {
+                    instance->mapGeneratePending = false;
+                    instance->generateMap(instance->mapGenerateZoom);
+                }
+                if (instance->pendingTiles.empty() && !instance->vectorSteps.empty())
+                {
+                    std::vector<PendingTile> nextTiles;
+                    const int8_t nextDirX = instance->vectorSteps.front().dirX;
+                    const int8_t nextDirY = instance->vectorSteps.front().dirY;
+                    nextTiles.swap(instance->vectorSteps.front().tiles);
+                    instance->vectorSteps.erase(instance->vectorSteps.begin());
+                    instance->pendingTiles.swap(nextTiles);
+                    instance->vectorDirX = nextDirX;
+                    instance->vectorDirY = nextDirY;
+                    instance->vectorPending = true;
+                    instance->pendingTilesNotEmpty = true;
+                }
+                bool zoomChanged = (instance->zoomLevel != lastZoom);
+                bool fullReset = zoomChanged || (instance->pendingTiles.size() >= (size_t)(instance->tilesGrid * instance->tilesGrid));
+                bool vectorRender = mapSet.vectorMap && instance->vectorPending && !fullReset;
+                lastZoom = instance->zoomLevel;
+
+                // A generate request can early-return inside generateMap (no zoom,
+                // tile or scroll change); with no tiles or steps queued there is
+                // nothing to rasterize. Only a pending composition (heading/offset
+                // change without new tiles) wakes this path: compose the latest
+                // frame directly and idle instead of re-rendering the layers.
+                // On ESP32-P4 composition stays on the GUI thread instead of the render task.
+                if (instance->pendingTiles.empty() && instance->vectorSteps.empty() && !vectorRender)
+                {
+                    bool composed = false;
+#if !defined(CONFIG_IDF_TARGET_ESP32P4)
+                    if (instance->mapComposePending)
+                    {
+                        EventBits_t freeBits = xEventGroupWaitBits(instance->mapEventGroup, MAP_EVENT_FREE, pdFALSE, pdTRUE, pdMS_TO_TICKS(50));
+                        if (freeBits & MAP_EVENT_FREE)
+                        {
+                            instance->mapComposePending = false;
+                            instance->composeMap();
+                            xEventGroupSetBits(instance->mapEventGroup, MAP_EVENT_DONE);
+                            xEventGroupClearBits(instance->mapEventGroup, MAP_EVENT_START);
+                            composed = true;
+                        }
+                    }
+#endif
+                    xSemaphoreGiveRecursive(instance->mapMutex);
+                    if (composed)
+                        triggerMapRedraw();
+                    continue;
+                }
+
+                const int64_t passStartUs = esp_timer_get_time();
+                atomicMarkUs = passStartUs;
+                holdPhaseStartUs = passStartUs;
+                holdPhase = static_cast<uint8_t>(HoldPhase::Rst);
+
+                /** Imputa a su fase el tiempo retenido desde el ultimo corte y reabre el
+                 *  tramo en el instante dado. El maximo asi seguido es el de un tramo de fase,
+                 *  no el de un tramo de cesion: sigue siendo valido en las pasadas que nunca ceden. */
+                auto flushHold = [&](int64_t nowUs)
+                {
+                    const uint32_t spanUs = (uint32_t)(nowUs - holdPhaseStartUs);
+                    holdUsByPhase[holdPhase] += spanUs;
+                    if (spanUs > holdMaxUs)
+                    {
+                        holdMaxUs = spanUs;
+                        holdMaxPhase = holdPhase;
+                    }
+                    holdPhaseStartUs = nowUs;
+                };
+
+                auto setHoldPhase = [&](HoldPhase phase)
+                {
+                    flushHold(esp_timer_get_time());
+                    holdPhase = static_cast<uint8_t>(phase);
+                };
+
+                const int64_t resetMarkUs = esp_timer_get_time();
+                if (fullReset)
+                {
+                    instance->vectorPending = false;
+                    instance->vectorCapped = false;
+                    xEventGroupClearBits(instance->mapEventGroup, MAP_EVENT_DONE | MAP_EVENT_ERROR);
+                    xEventGroupSetBits(instance->mapEventGroup, MAP_EVENT_START);
+
+                    if (zoomChanged)
+                    {
+                        const int64_t freeMarkUs = esp_timer_get_time();
+                        for (auto& entry : instance->vectorCache)
+                            heap_caps_free(entry.data);
+
+                        instance->vectorCache.clear();
+                        for (auto& freeBuf : instance->bufferFreeList)
+                            heap_caps_free(freeBuf.data);
+
+                        instance->bufferFreeList.clear();
+                        rstFreeUs += (uint32_t)(esp_timer_get_time() - freeMarkUs);
+                    }
+
+                    instance->featurePool.clear();
+                    instance->decodedCoords.clear();
+                    for (int i = 0; i < 16; i++)
+                    {
+                        instance->layers[i].clear();
+                        instance->layersCasing[i].clear();
+                        instance->layersText[i].clear();
+                    }
+
+                    if (mapSet.vectorMap)
+                    {
+                        const int64_t openMarkUs = esp_timer_get_time();
+                        VectMapReader::openPack(instance->zoomLevel);
+                        rstOpenUs += (uint32_t)(esp_timer_get_time() - openMarkUs);
+                    }
+                    else if (instance->mapTempSprite.getBuffer())
+                    {
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+                        uint8_t* buf = static_cast<uint8_t*>(instance->mapTempSprite.getBuffer());
+                        if (((uint32_t)buf & 0x7F) == 0)
+                        {
+                            ppa_fill_oper_config_t cfg = {};
+                            cfg.fill_argb_color.val = rgb565ToArgb8888(TFT_WHITE);
+                            cfg.out.buffer = buf;
+                            cfg.out.buffer_size = instance->tileWidth * instance->tileHeight * 2;
+                            cfg.out.pic_w = instance->tileWidth;
+                            cfg.out.pic_h = instance->tileHeight;
+                            cfg.out.block_offset_x = 0;
+                            cfg.out.block_offset_y = 0;
+                            cfg.out.fill_cm = PPA_FILL_COLOR_MODE_RGB565;
+                            cfg.fill_block_w = instance->tileWidth;
+                            cfg.fill_block_h = instance->tileHeight;
+                            cfg.mode = PPA_TRANS_MODE_BLOCKING;
+                            ppa_do_fill(instance->ppaFillClient, &cfg);
+                            esp_cache_msync(buf, instance->tileWidth * instance->tileHeight * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+                        }
+                        else
+                        {
+                            instance->mapTempSprite.fillSprite(TFT_WHITE);
+                        }
 #else
-    mapHeading = gps.gpsData.heading;
+                        instance->mapTempSprite.fillSprite(TFT_WHITE);
+#endif
+                    }
+                }
+                rstUs += (uint32_t)(esp_timer_get_time() - resetMarkUs);
+
+                if (vectorRender)
+                {
+                    const int16_t shiftX = -instance->vectorDirX * mapTileSize;
+                    const int16_t shiftY = -instance->vectorDirY * mapTileSize;
+                    setHoldPhase(HoldPhase::Scr);
+                    const int64_t scrollMarkUs = esp_timer_get_time();
+                    instance->scrollVectorSprite(shiftX, shiftY);
+                    scrUs += (uint32_t)(esp_timer_get_time() - scrollMarkUs);
+                    setHoldPhase(HoldPhase::Lbl);
+                    for (auto& label : instance->placedLabelsCache)
+                    {
+                        label.x += shiftX;
+                        label.y += shiftY;
+                    }
+                    instance->placedLabelsCache.erase(std::remove_if(instance->placedLabelsCache.begin(), instance->placedLabelsCache.end(),
+                                                                      [instance](const LabelRect& label)
+                                                                      {
+                                                                          return label.x + label.w < 0 || label.y + label.h < 0 ||
+                                                                                 label.x >= (int16_t)instance->tileWidth ||
+                                                                                 label.y >= (int16_t)instance->tileHeight;
+                                                                      }),
+                                                       instance->placedLabelsCache.end());
+                    instance->featurePool.clear();
+                    instance->decodedCoords.clear();
+                    for (int i = 0; i < 16; i++)
+                    {
+                        instance->layers[i].clear();
+                        instance->layersCasing[i].clear();
+                        instance->layersText[i].clear();
+                    }
+                }
+
+                /** Cierra el tramo de tenencia del mutex en curso y memoriza el más largo de la pasada.
+                 *  El tramo atómico es el techo de latencia de entrada: el render task no suelta
+                 *  mapMutex hasta la siguiente cesión, y scrollMap solo la pide con timeout (10 ms,
+                 *  200 ms en EXTRA_LARGE_SCREEN), así que el scroll se queda pendiente durante
+                 *  ese tramo entero.
+                 *  Se llama en cada cesión del mutex y al final de la pasada (para el tramo de cola).
+                 *  Reparte el tiempo retenido por fases; el tramo de cesion mas largo lo sigue
+                 *  midiendo atomicMaxUs, y holdMax@ del log es el tramo de fase mas largo. */
+                auto closeAtomicHold = [&]()
+                {
+                    const int64_t nowUs = esp_timer_get_time();
+                    const uint32_t holdUs = (uint32_t)(nowUs - atomicMarkUs);
+                    flushHold(nowUs);
+                    if (holdUs > atomicMaxUs)
+                        atomicMaxUs = holdUs;
+                    atomicMarkUs = nowUs;
+                    yldCount++;
+                };
+
+                // Yields mutex briefly so other tasks can run between tile renders.
+                // Returns true if rendering should abort (mutex lost or new viewport pending).
+                // During incremental vector render the mutex is only released between border tiles
+                // when the renderer is falling behind the finger (queued steps or pending scroll
+                // deltas); a slow single crossing stays atomic so the incoming edge is not left
+                // half-painted and no snapback occurs. The sequence aborts only if a fallback,
+                // commit or full-grid reset invalidated the current band.
+                bool stepBehindFinger = false;
+                auto yieldTile = [&]() -> bool
+                {
+                    if (vectorRender)
+                    {
+                        const int16_t halfTile = mapTileSize / 2;
+                        const bool behindFinger = !instance->vectorSteps.empty() ||
+                                                  abs(instance->pendingDx) >= halfTile ||
+                                                  abs(instance->pendingDy) >= halfTile;
+                        if (!behindFinger)
+                            return false;
+                        stepBehindFinger = true;
+                    }
+                    const int64_t yieldMarkUs = esp_timer_get_time();
+                    closeAtomicHold();
+                    xSemaphoreGiveRecursive(instance->mapMutex);
+                    vTaskDelay(1);
+                    const int64_t retakeMarkUs = esp_timer_get_time();
+                    const TaskHandle_t rivalHandle = xSemaphoreGetMutexHolder(instance->mapMutex);
+                    bool shouldAbort = xSemaphoreTakeRecursive(instance->mapMutex, pdMS_TO_TICKS(100)) != pdTRUE;
+                    const int64_t retakeEndUs = esp_timer_get_time();
+                    const uint32_t waitUs = (uint32_t)(retakeEndUs - retakeMarkUs);
+                    yldDelayUs += (uint32_t)(retakeMarkUs - yieldMarkUs);
+                    yldWaitUs += waitUs;
+                    yldUs += (uint32_t)(retakeEndUs - yieldMarkUs);
+                    if (waitUs > (uint32_t)YLD_CONTENTION_US)
+                    {
+                        yldContend++;
+                        snprintf(yldRival, sizeof(yldRival), "%s",
+                                 rivalHandle != nullptr ? pcTaskGetName(rivalHandle) : "late");
+                    }
+                    holdPhaseStartUs = retakeEndUs;
+                    if (!shouldAbort)
+                    {
+                        if (vectorRender)
+                        {
+                            if (!instance->vectorPending)
+                                shouldAbort = true;
+                            else if (instance->pendingTiles.size() >= (size_t)(instance->tilesGrid * instance->tilesGrid))
+                                shouldAbort = true;
+                        }
+                        else if (instance->pendingTiles.size() >= (size_t)(instance->tilesGrid * instance->tilesGrid))
+                            shouldAbort = true;
+                    }
+                    return shouldAbort;
+                };
+
+                // Yields mutex briefly between feature render passes (endWrite/startWrite around the pause).
+                // Returns true if rendering should abort.
+                auto yieldFeature = [&]() -> bool
+                {
+                    instance->mapTempSprite.endWrite();
+                    closeAtomicHold();
+                    const int64_t featureYieldMarkUs = esp_timer_get_time();
+                    xSemaphoreGiveRecursive(instance->mapMutex);
+                    vTaskDelay(pdMS_TO_TICKS(2));
+                    const int64_t featureRetakeMarkUs = esp_timer_get_time();
+                    bool shouldAbort = xSemaphoreTakeRecursive(instance->mapMutex, pdMS_TO_TICKS(100)) != pdTRUE;
+                    const int64_t featureRetakeEndUs = esp_timer_get_time();
+                    yldDelayUs += (uint32_t)(featureRetakeMarkUs - featureYieldMarkUs);
+                    yldWaitUs += (uint32_t)(featureRetakeEndUs - featureRetakeMarkUs);
+                    yldUs += (uint32_t)(featureRetakeEndUs - featureYieldMarkUs);
+                    holdPhaseStartUs = featureRetakeEndUs;
+                    if (!shouldAbort)
+                    {
+                        if (vectorRender)
+                        {
+                            if (!instance->vectorPending)
+                                shouldAbort = true;
+                            else if (instance->pendingTiles.size() >= (size_t)(instance->tilesGrid * instance->tilesGrid))
+                                shouldAbort = true;
+                        }
+                        else if (!instance->pendingTiles.empty())
+                            shouldAbort = true;
+                    }
+                    if (!shouldAbort)
+                        instance->mapTempSprite.startWrite();
+                    return shouldAbort;
+                };
+
+                bool aborted = false;
+                setHoldPhase(HoldPhase::Tile);
+                while (!instance->pendingTiles.empty())
+                {
+                    PendingTile t = instance->pendingTiles.back();
+                    instance->pendingTiles.pop_back();
+                    if (instance->pendingTiles.empty() && instance->vectorSteps.empty())
+                        instance->pendingTilesNotEmpty = false;
+                    if (t.type == TILE_NAV)
+                    {
+                        const int64_t tileMarkUs = esp_timer_get_time();
+                        instance->renderVectorTile(t.x, t.y, instance->zoomLevel, t.screenX, t.screenY, instance->mapTempSprite);
+                        decUs += (uint32_t)(esp_timer_get_time() - tileMarkUs);
+                        if (yieldTile()) { aborted = true; break; }
+                    }
+                    else if (t.type == TILE_PNG)
+                    {
+                        const int64_t tileMarkUs = esp_timer_get_time();
+                        instance->renderPngTile(t.x, t.y, instance->zoomLevel, t.screenX, t.screenY, instance->mapTempSprite);
+                        decUs += (uint32_t)(esp_timer_get_time() - tileMarkUs);
+                        if (yieldTile()) { aborted = true; break; }
+                    }
+                }
+
+                if (aborted)
+                {
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+                    // The active buffer was already swapped; never let displayMap
+                    // read it while the DMA copy is still writing it.
+                    while (instance->srmInFlight)
+                        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+#endif
+                    resetPassCounters();
+                    xSemaphoreGiveRecursive(instance->mapMutex);
+                    continue;
+                }
+
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+                // The SRM copy runs during the band decode above; wait for it to
+                // finish before painting over the copied region (track/waypoint
+                // draw into it too). Normally already done (decode > copy time).
+                setHoldPhase(HoldPhase::Srm);
+                const int64_t srmMarkUs = esp_timer_get_time();
+                while (instance->srmInFlight)
+                    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+                srmUs += (uint32_t)(esp_timer_get_time() - srmMarkUs);
 #endif
 
-    Maps::mapTempSprite.pushImage(Maps::wptPosX - 8, Maps::wptPosY - 8, 16, 16, (uint16_t *)waypoint, TFT_BLACK);
+                if (!mapSet.vectorMap)
+                {
+                    const int32_t tlX = (int32_t)instance->mapTlX;
+                    const int32_t tlY = (int32_t)instance->mapTlY;
+                    instance->totalBounds = instance->getTileBounds((uint32_t)tlX, (uint32_t)tlY, instance->zoomLevel);
+                    const tileBounds brBounds = instance->getTileBounds((uint32_t)(tlX + instance->tilesGrid - 1),
+                                                                        (uint32_t)(tlY + instance->tilesGrid - 1), instance->zoomLevel);
+                    if (brBounds.lat_min < instance->totalBounds.lat_min)
+                        instance->totalBounds.lat_min = brBounds.lat_min;
+                    if (brBounds.lat_max > instance->totalBounds.lat_max)
+                        instance->totalBounds.lat_max = brBounds.lat_max;
+                    if (brBounds.lon_min < instance->totalBounds.lon_min)
+                        instance->totalBounds.lon_min = brBounds.lon_min;
+                    if (brBounds.lon_max > instance->totalBounds.lon_max)
+                        instance->totalBounds.lon_max = brBounds.lon_max;
 
-    if (Maps::mapTileSize == Maps::renderMapTileSize && Maps::followGps)
-    {
-      Maps::navArrowPosition = Maps::coord2ScreenPos(gps.gpsData.longitude, gps.gpsData.latitude, Maps::zoomLevel, Maps::renderMapTileSize);
-      Maps::mapTempSprite.setPivot(Maps::renderMapTileSize + Maps::navArrowPosition.posX, Maps::renderMapTileSize + Maps::navArrowPosition.posY);
+                    if (instance->isMapFound && instance->isCoordInBounds(instance->destLat, instance->destLon, instance->totalBounds))
+                        instance->coords2map(instance->destLat, instance->destLon, instance->totalBounds, &instance->wptPosX, &instance->wptPosY);
+                    else
+                    {
+                        instance->wptPosX = -1;
+                        instance->wptPosY = -1;
+                    }
+
+                    instance->displayOffsetX = instance->offsetX;
+                    instance->displayOffsetY = instance->offsetY;
+                    instance->lastTileX = instance->tileX;
+                    instance->lastTileY = instance->tileY;
+
+                    setHoldPhase(HoldPhase::Trk);
+                    instance->drawTrack(instance->mapTempSprite);
+                    instance->drawWaypoint(instance->mapTempSprite);
+                    instance->redrawMap = true;
+#if !defined(CONFIG_IDF_TARGET_ESP32P4)
+                    if (instance->mapComposePending)
+                    {
+                        EventBits_t freeBits = xEventGroupWaitBits(instance->mapEventGroup, MAP_EVENT_FREE, pdFALSE, pdTRUE, pdMS_TO_TICKS(50));
+                        if (freeBits & MAP_EVENT_FREE)
+                        {
+                            instance->mapComposePending = false;
+                            instance->composeMap();
+                        }
+                    }
+#endif
+                    xEventGroupSetBits(instance->mapEventGroup, MAP_EVENT_DONE);
+                    xEventGroupClearBits(instance->mapEventGroup, MAP_EVENT_START);
+                    closeAtomicHold();
+                    xSemaphoreGiveRecursive(instance->mapMutex);
+                    triggerMapRedraw();
+                    continue;
+                }
+
+                if (!vectorRender && instance->mapTempSprite.getBuffer())
+                {
+                    setHoldPhase(HoldPhase::Bkg);
+                    const int64_t bkgMarkUs = esp_timer_get_time();
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+                    uint8_t* buf = static_cast<uint8_t*>(instance->mapTempSprite.getBuffer());
+                    if (((uint32_t)buf & 0x7F) == 0)
+                    {
+                        ppa_fill_oper_config_t cfg = {};
+                        cfg.fill_argb_color.val = spriteColorToArgb8888(mapBackgroundColor);
+                        cfg.out.buffer = buf;
+                        cfg.out.buffer_size = instance->tileWidth * instance->tileHeight * 2;
+                        cfg.out.pic_w = instance->tileWidth;
+                        cfg.out.pic_h = instance->tileHeight;
+                        cfg.out.block_offset_x = 0;
+                        cfg.out.block_offset_y = 0;
+                        cfg.out.fill_cm = PPA_FILL_COLOR_MODE_RGB565;
+                        cfg.fill_block_w = instance->tileWidth;
+                        cfg.fill_block_h = instance->tileHeight;
+                        cfg.mode = PPA_TRANS_MODE_BLOCKING;
+                        ppa_do_fill(instance->ppaFillClient, &cfg);
+                        esp_cache_msync(buf, instance->tileWidth * instance->tileHeight * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+                    }
+                    else
+                    {
+                        instance->mapTempSprite.fillSprite(mapBackgroundColor);
+                    }
+#else
+                    instance->mapTempSprite.fillSprite(mapBackgroundColor);
+#endif
+                    bkgUs += (uint32_t)(esp_timer_get_time() - bkgMarkUs);
+                }
+
+                instance->update3DCache();
+                if (!vectorRender)
+                    instance->placedLabelsCache.clear();
+#if defined(EXTRA_LARGE_SCREEN)
+                const bool inertiaGlide = instance->inertia &&
+                                          (fabsf(instance->velocityX) > INERTIA_LOD_MIN_VELOCITY ||
+                                           fabsf(instance->velocityY) > INERTIA_LOD_MIN_VELOCITY);
+                aggressiveLod = vectorRender && (stepBehindFinger || inertiaGlide);
+#else
+                aggressiveLod = vectorRender && stepBehindFinger;
+#endif
+                passAggressive = aggressiveLod;
+                if (aggressiveLod)
+                    instance->vectorCapped = true;
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+                if (!aggressiveLod)
+                {
+                    const int64_t prio0MarkUs = esp_timer_get_time();
+                    ppaTiles += instance->ppaFillPrio0Tiles();
+                    const uint32_t prio0Us = (uint32_t)(esp_timer_get_time() - prio0MarkUs);
+                    bkgUs += prio0Us;
+                    ppaUs += prio0Us;
+                }
+#endif
+                setHoldPhase(HoldPhase::Paint);
+                const int64_t writeMarkUs = esp_timer_get_time();
+                instance->mapTempSprite.startWrite();
+                uint32_t lastYield = millisIDF();
+                uint32_t loopCounter = 0;
+
+                for (int i = 0; i < 16 && !aborted; i++)
+                {
+                    // While falling behind the finger, skip low-priority fill layers
+                    // (landuse/forest/parks) but keep the ground layer 0 and roads+.
+                    if (aggressiveLod && i > 0 && i < 7)
+                        continue;
+                    const auto& layer = instance->layers[i];
+                    if (layer.empty())
+                        continue;
+
+                    // Pass 1: Polygons, Points, and LineString Outlines (Casing)
+                    for (uint16_t idx : layer)
+                    {
+                        if ((++loopCounter & 127) == 0)
+                        {
+                            uint32_t now = millisIDF();
+                            if (now - lastYield > 40)
+                            {
+                                if (yieldFeature()) { aborted = true; break; }
+                                lastYield = millisIDF();
+                            }
+                        }
+
+                        const auto& feat = instance->featurePool[idx];
+                        if (feat.geomType == NavGeomType::Polygon)
+                        {
+                            const uint32_t fillPxBefore = fillPx;
+                            const uint32_t fillUsBefore = fillUs;
+                            const int64_t markUs = esp_timer_get_time();
+                            instance->renderVectorPolygon(feat, instance->mapTempSprite);
+                            const uint32_t polyDeltaUs = (uint32_t)(esp_timer_get_time() - markUs);
+                            polyUs += polyDeltaUs;
+                            polyUsByLayer[i] += polyDeltaUs;
+                            fillPxByLayer[i] += fillPx - fillPxBefore;
+                            fillUsByLayer[i] += fillUs - fillUsBefore;
+                            polyCntByLayer[i]++;
+                            polyCount++;
+                        }
+                        else if (feat.geomType == NavGeomType::Point)
+                        {
+                            const int64_t markUs = esp_timer_get_time();
+                            instance->renderVectorPoint(feat, instance->mapTempSprite);
+                            pointUs += (uint32_t)(esp_timer_get_time() - markUs);
+                        }
+                        else if (feat.geomType == NavGeomType::LineString)
+                        {
+                            const int64_t markUs = esp_timer_get_time();
+                            instance->renderVectorLine(feat, instance->mapTempSprite, feat.casing);
+                            lineUs += (uint32_t)(esp_timer_get_time() - markUs);
+                            lineCount++;
+                        }
+                    }
+
+                    if (aborted)
+                        break;
+
+                    // Pass 2: LineString bodies (from pre-separated casing list)
+                    for (uint16_t idx : instance->layersCasing[i])
+                    {
+                        if ((++loopCounter & 127) == 0)
+                        {
+                            uint32_t now = millisIDF();
+                            if (now - lastYield > 40)
+                            {
+                                if (yieldFeature()) { aborted = true; break; }
+                                lastYield = millisIDF();
+                            }
+                        }
+                        const int64_t markUs = esp_timer_get_time();
+                        instance->renderVectorLine(instance->featurePool[idx], instance->mapTempSprite, false);
+                        lineUs += (uint32_t)(esp_timer_get_time() - markUs);
+                        lineCount++;
+                    }
+
+                    if (aborted)
+                        break;
+
+                }
+
+                if (!aggressiveLod)
+                {
+                    instance->loadMapFont();   // lazy: only when the vector text pass will run
+                    for (int i = 0; i < 16 && !aborted; i++)
+                    {
+                        for (uint16_t idx : instance->layersText[i])
+                        {
+                            if ((++loopCounter & 127) == 0)
+                            {
+                                uint32_t now = millisIDF();
+                                if (now - lastYield > 40)
+                                {
+                                    if (yieldFeature()) { aborted = true; break; }
+                                    lastYield = millisIDF();
+                                }
+                            }
+                            const int64_t markUs = esp_timer_get_time();
+                            instance->renderVectorText(instance->featurePool[idx], instance->mapTempSprite, instance->placedLabelsCache);
+                            textUs += (uint32_t)(esp_timer_get_time() - markUs);
+                        }
+                    }
+                }
+
+                if (aborted)
+                {
+                    aggressiveLod = false;
+                    resetPassCounters();
+                    if (xSemaphoreGetMutexHolder(instance->mapMutex) == xTaskGetCurrentTaskHandle())
+                        xSemaphoreGiveRecursive(instance->mapMutex);
+
+                    continue;
+                }
+
+                instance->mapTempSprite.endWrite();
+                wrUs += (uint32_t)(esp_timer_get_time() - writeMarkUs);
+                aggressiveLod = false;
+                const bool sequencePending = vectorRender && !instance->vectorSteps.empty();
+                if (vectorRender)
+                {
+                    instance->vectorPending = sequencePending;
+                    if (!sequencePending)
+                    {
+                        instance->vectorDirX = 0;
+                        instance->vectorDirY = 0;
+                    }
+                }
+                // After an aggressive sequence, repaint the full viewport once the finger
+                // stops so skipped low layers and text are restored at full detail.
+                if (vectorRender && instance->vectorCapped && !sequencePending)
+                {
+                    instance->vectorCapped = false;
+                    instance->enqueueTileGrid(instance->tileX, instance->tileY, TILE_NAV);
+                }
+                for (auto& entry : instance->vectorCache)
+                {
+                    if (entry.pinLeft > 0)
+                        entry.pinLeft--;
+                    else
+                        entry.isPinned = false;
+                }
+
+                instance->displayOffsetX = instance->offsetX;
+                instance->displayOffsetY = instance->offsetY;
+                instance->lastTileX = instance->tileX;
+                instance->lastTileY = instance->tileY;
+
+                setHoldPhase(HoldPhase::Trk);
+                const int64_t trackMarkUs = esp_timer_get_time();
+                instance->drawTrack(instance->mapTempSprite);
+                instance->drawWaypoint(instance->mapTempSprite);
+                trackUs += (uint32_t)(esp_timer_get_time() - trackMarkUs);
+                instance->redrawMap = true;
+
+                bool frameReady = true;
+#if !defined(CONFIG_IDF_TARGET_ESP32P4)
+                if (instance->mapComposePending && !sequencePending)
+                {
+                    EventBits_t freeBits = xEventGroupWaitBits(instance->mapEventGroup, MAP_EVENT_FREE, pdFALSE, pdTRUE, pdMS_TO_TICKS(50));
+                    if (freeBits & MAP_EVENT_FREE)
+                    {
+                        instance->mapComposePending = false;
+                        instance->composeMap();
+                    }
+                    else
+                        frameReady = false;
+                }
+#endif
+
+                if (sequencePending)
+                {
+                    xEventGroupClearBits(instance->mapEventGroup, MAP_EVENT_DONE);
+                    xEventGroupSetBits(instance->mapEventGroup, MAP_EVENT_START);
+                }
+                else if (frameReady)
+                {
+                    xEventGroupSetBits(instance->mapEventGroup, MAP_EVENT_DONE);
+                    xEventGroupClearBits(instance->mapEventGroup, MAP_EVENT_START);
+                }
+                setHoldPhase(HoldPhase::Tail);
+                const int64_t passEndUs = esp_timer_get_time();
+                closeAtomicHold();
+                totalUs += (uint32_t)(passEndUs - passStartUs);
+                const bool viewportComplete = !sequencePending;
+                if (viewportComplete)
+                    passCounter++;
+                xSemaphoreGiveRecursive(instance->mapMutex);
+                if (viewportComplete)
+                {
+                    const uint32_t measuredUs = rstUs + scrUs + decUs + bkgUs + srmUs + wrUs + trackUs + yldUs;
+                    const uint32_t restUs = totalUs > measuredUs ? totalUs - measuredUs : 0;
+                    ESP_LOGI(TAG,
+                             "PASS z%u #%u | %.1fms | rst %.1fms | dec %.1fms | yld %.1fms | atc %.1fms x%u | scr %.1fms | bkg %.1fms | srm %.1fms | wr %.1fms | poly %.1fms (fill %.1fms) | line %.1fms | point %.1fms | text %.1fms | trk %.1fms | ppa %.1fms | polydec %.1fms | fillPx %u | linePx %u | trkPx %u | ppaTiles %u | %up %ul",
+                             (unsigned)instance->zoomLevel,
+                             (unsigned)passCounter,
+                             totalUs / 1000.0,
+                             rstUs / 1000.0,
+                             decUs / 1000.0,
+                             yldUs / 1000.0,
+                             atomicMaxUs / 1000.0,
+                             (unsigned)yldCount,
+                             scrUs / 1000.0,
+                             bkgUs / 1000.0,
+                             srmUs / 1000.0,
+                             wrUs / 1000.0,
+                             polyUs / 1000.0,
+                             fillUs / 1000.0,
+                             lineUs / 1000.0,
+                             pointUs / 1000.0,
+                             textUs / 1000.0,
+                             trackUs / 1000.0,
+                             ppaUs / 1000.0,
+                             polyDecUs / 1000.0,
+                             (unsigned)fillPx,
+                             (unsigned)linePx,
+                             (unsigned)trkPx,
+                             (unsigned)ppaTiles,
+                             (unsigned)polyCount,
+                             (unsigned)lineCount);
+                    ESP_LOGI(TAG,
+                             "PASSDETAIL z%u #%u | rest %.1fms | rst[free %.1fms open %.1fms] | dec[load %.1fms max %.1fms decode %.1fms] | yld[delay %.1fms wait %.1fms contend %u rival %s] | holdmax@%s %.1fms | hold rst %.1f scr %.1f lbl %.1f tile %.1f srm %.1f bkg %.1f paint %.1f trk %.1f tail %.1f",
+                             (unsigned)instance->zoomLevel,
+                             (unsigned)passCounter,
+                             restUs / 1000.0,
+                             rstFreeUs / 1000.0,
+                             rstOpenUs / 1000.0,
+                             decLoadUs / 1000.0,
+                             decLoadMaxUs / 1000.0,
+                             decDecUs / 1000.0,
+                             yldDelayUs / 1000.0,
+                             yldWaitUs / 1000.0,
+                             (unsigned)yldContend,
+                             yldRival,
+                             holdPhaseName[holdMaxPhase],
+                             holdMaxUs / 1000.0,
+                             holdUsByPhase[static_cast<uint8_t>(HoldPhase::Rst)] / 1000.0,
+                             holdUsByPhase[static_cast<uint8_t>(HoldPhase::Scr)] / 1000.0,
+                             holdUsByPhase[static_cast<uint8_t>(HoldPhase::Lbl)] / 1000.0,
+                             holdUsByPhase[static_cast<uint8_t>(HoldPhase::Tile)] / 1000.0,
+                             holdUsByPhase[static_cast<uint8_t>(HoldPhase::Srm)] / 1000.0,
+                             holdUsByPhase[static_cast<uint8_t>(HoldPhase::Bkg)] / 1000.0,
+                             holdUsByPhase[static_cast<uint8_t>(HoldPhase::Paint)] / 1000.0,
+                             holdUsByPhase[static_cast<uint8_t>(HoldPhase::Trk)] / 1000.0,
+                             holdUsByPhase[static_cast<uint8_t>(HoldPhase::Tail)] / 1000.0);
+                    {
+                        static char layerLine[448];
+                        int off = snprintf(layerLine, sizeof(layerLine), "[LAYER] z%u #%u lod%u px/poly/fill/n",
+                                           (unsigned)instance->zoomLevel, (unsigned)passCounter,
+                                           (unsigned)passAggressive);
+                        for (uint8_t l = 0; l < 16; l++)
+                        {
+                            if (polyCntByLayer[l] == 0)
+                                continue;
+                            int n = snprintf(layerLine + off, sizeof(layerLine) - off,
+                                             " | L%u %luk %.1f %.1f %u",
+                                             (unsigned)l, (unsigned long)(fillPxByLayer[l] / 1000),
+                                             polyUsByLayer[l] / 1000.0, fillUsByLayer[l] / 1000.0,
+                                             (unsigned)polyCntByLayer[l]);
+                            if (n > 0 && off + n < (int)sizeof(layerLine))
+                                off += n;
+                            else
+                                break;
+                        }
+                        ESP_LOGI(TAG, "%s", layerLine);
+                    }
+                    resetPassCounters();
+                }
+                triggerMapRedraw();
+            }
+        }
+        else if (mapSet.vectorMap)
+            instance->prefetchNextTile();
+        else
+            instance->prefetchPngTile();
+        vTaskDelay(1);
     }
-    else if (Maps::mapTileSize == Maps::renderMapTileSize && !Maps::followGps)
-    {
-      int16_t pivotX = Maps::tileWidth / 2 + Maps::offsetX;
-      int16_t pivotY = Maps::tileHeight / 2 + Maps::offsetY;
-      Maps::mapTempSprite.setPivot(pivotX, pivotY);
-    }
-    else if (Maps::mapTileSize == Maps::vectorMapTileSize)
-      Maps::mapTempSprite.setPivot(Maps::vectorMapTileSize, Maps::vectorMapTileSize);
+}
+
+/**
+ * @brief Predictively preloads vector tiles while the render task is idle.
+ *
+ * @details Runs only when the pending queue is empty (no active render). On ESP32-P4 it
+ *          returns before taking the mutex while the zoom, the centre tile and the 45 degree
+ *          direction sector stay the same as the last completed ring, so the idle loop does
+ *          not rebuild a ring that is already the right one; a ring whose loads failed is not
+ *          retried until that key changes. Otherwise it loads the leading border of the next
+ *          grid (Chebyshev radius tilesGrid/2 + 1), ordered by dot product with the movement
+ *          direction (GPS heading while following, drag velocity otherwise), so a tile
+ *          crossing or a 90 degree turn does not stall on an SD read. Loaded tiles stay
+ *          pinned for PREFETCH_PIN_FRAMES render cycles. On the other targets the single-tile
+ *          heading prefetch is kept unchanged.
+ */
+void Maps::prefetchNextTile()
+{
+    if (!mapSet.vectorMap)
+        return;
+
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    float dirTileX;
+    float dirTileY;
+    uint32_t centerTileX;
+    uint32_t centerTileY;
 
     if (Maps::followGps)
     {
-      Maps::mapTempSprite.pushRotated(&(Maps::mapSprite), 360 - mapHeading, TFT_TRANSPARENT);
-      Maps::arrowSprite.pushRotated(&(Maps::mapSprite), 0, TFT_BLACK);
+        const Gps::GpsSnapshot gpsSnap = gps.getSnapshot();
+        if (gpsSnap.speed < PREFETCH_MIN_SPEED_KMH)
+            return;
+        const float rad = gpsSnap.heading * (float)M_PI / 180.0f;
+        dirTileX = sinf(rad);
+        dirTileY = -cosf(rad);
+        centerTileX = lon2tilex(gpsSnap.longitude, zoomLevel);
+        centerTileY = lat2tiley(gpsSnap.latitude, zoomLevel);
     }
     else
-      Maps::mapTempSprite.pushRotated(&mapSprite, 0, TFT_TRANSPARENT);
- 
-    Maps::drawMapWidgets(mapSet);
-  }
-  else
-  {
-    if (Maps::scrollUpdated && !Maps::followGps)
-     Maps::mapTempSprite.pushSprite(&(Maps::mapSprite), 0, 0, TFT_TRANSPARENT);
+    {
+        if (fabsf(velocityX) < PREFETCH_MIN_DRAG_VELOCITY && fabsf(velocityY) < PREFETCH_MIN_DRAG_VELOCITY)
+            return;
+        dirTileX = velocityX;
+        dirTileY = velocityY;
+        centerTileX = currentMapTile.tilex;
+        centerTileY = currentMapTile.tiley;
+    }
+
+    uint8_t dirSector = 0;
+    const float absDirX = fabsf(dirTileX);
+    const float absDirY = fabsf(dirTileY);
+    if (absDirY >= absDirX * PREFETCH_DIR_AXIS_RATIO)
+        dirSector = (dirTileY < 0.0f) ? 0 : 4;
+    else if (absDirX >= absDirY * PREFETCH_DIR_AXIS_RATIO)
+        dirSector = (dirTileX < 0.0f) ? 6 : 2;
+    else if (dirTileX < 0.0f)
+        dirSector = (dirTileY < 0.0f) ? 7 : 5;
     else
-     Maps::mapTempSprite.pushSprite(&(Maps::mapSprite), 0, 0, TFT_TRANSPARENT);
-  }
+        dirSector = (dirTileY < 0.0f) ? 1 : 3;
+
+    if (prefetchRingValid
+        && lastPrefetchRingKey.zoom == (uint32_t)zoomLevel
+        && lastPrefetchRingKey.tileX == centerTileX
+        && lastPrefetchRingKey.tileY == centerTileY
+        && lastPrefetchRingKey.dirSector == dirSector)
+        return;
+
+    if (xSemaphoreTakeRecursive(mapMutex, pdMS_TO_TICKS(100)) != pdTRUE)
+        return;
+
+    const int16_t radius = (int16_t)tilesGrid / 2 + 1;
+    struct Neighbor
+    {
+        int16_t dx;
+        int16_t dy;
+        float dot;
+    };
+    Neighbor ring[64];
+    uint8_t n = 0;
+    for (int16_t dy = -radius; dy <= radius; dy++)
+    {
+        for (int16_t dx = -radius; dx <= radius; dx++)
+        {
+            if (std::abs(dx) < radius && std::abs(dy) < radius)
+                continue;
+            if (dx == 0 && dy == 0)
+                continue;
+            const float dot = (float)dx * dirTileX + (float)dy * dirTileY;
+            if (dot < 0.0f)
+                continue;
+            ring[n].dx = dx;
+            ring[n].dy = dy;
+            ring[n].dot = dot;
+            n++;
+        }
+    }
+    std::sort(ring, ring + n, [](const Neighbor& a, const Neighbor& b) { return a.dot > b.dot; });
+
+    uint8_t loadedInPass = 0;
+    for (uint8_t i = 0; i < n && loadedInPass < PREFETCH_MAX_LOAD_PER_PASS; i++)
+    {
+        const uint32_t targetX = centerTileX + ring[i].dx;
+        const uint32_t targetY = centerTileY + ring[i].dy;
+        const uint32_t targetHash = (uint32_t(zoomLevel) << 28) | (uint32_t(targetX & 0x3FFF) << 14) | uint32_t(targetY & 0x3FFF);
+
+        bool present = false;
+        for (const auto& entry : vectorCache)
+        {
+            if (entry.tileHash == targetHash)
+            {
+                present = true;
+                break;
+            }
+        }
+        if (present)
+            continue;
+
+        size_t dataSize = 0;
+        if (!vectorCacheLookupOrLoad(targetX, targetY, zoomLevel, dataSize))
+            continue;
+
+        for (auto& entry : vectorCache)
+        {
+            if (entry.tileHash == targetHash)
+            {
+                entry.pinLeft = PREFETCH_PIN_FRAMES;
+                break;
+            }
+        }
+        loadedInPass++;
+    }
+
+    lastPrefetchRingKey.zoom = (uint32_t)zoomLevel;
+    lastPrefetchRingKey.tileX = centerTileX;
+    lastPrefetchRingKey.tileY = centerTileY;
+    lastPrefetchRingKey.dirSector = dirSector;
+    prefetchRingValid = true;
+
+    xSemaphoreGiveRecursive(mapMutex);
+#else
+    if (!Maps::followGps)
+        return;
+
+    const Gps::GpsSnapshot gpsSnap = gps.getSnapshot();
+    if (gpsSnap.speed < PREFETCH_MIN_SPEED_KMH)
+        return;
+
+    const uint32_t centerTileX = lon2tilex(gpsSnap.longitude, zoomLevel);
+    const uint32_t centerTileY = lat2tiley(gpsSnap.latitude, zoomLevel);
+
+    const uint8_t sector = (uint8_t)(((gpsSnap.heading + 22) % 360) / 45);
+    static const int8_t dirX[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+    static const int8_t dirY[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
+
+    const uint32_t targetX = centerTileX + dirX[sector];
+    const uint32_t targetY = centerTileY + dirY[sector];
+
+    const uint32_t targetHash = (uint32_t(zoomLevel) << 28) | (uint32_t(targetX & 0x3FFF) << 14) | uint32_t(targetY & 0x3FFF);
+    if (targetHash == lastPrefetchHash)
+        return;
+
+    if (xSemaphoreTakeRecursive(mapMutex, pdMS_TO_TICKS(100)) != pdTRUE)
+        return;
+
+    size_t dataSize = 0;
+    vectorCacheLookupOrLoad(targetX, targetY, zoomLevel, dataSize);
+    lastPrefetchHash = targetHash;
+
+    for (auto& entry : vectorCache)
+    {
+        if (entry.tileHash == targetHash)
+        {
+            entry.isPinned = false;
+            break;
+        }
+    }
+
+    xSemaphoreGiveRecursive(mapMutex);
+#endif
 }
 
 /**
- * @brief Set Waypoint coords in Map
+ * @brief Creates the PNG staging sprite on its first use.
  *
- * @param wptLat -> Waypoint Latitude
- * @param wptLon -> Waypoint Longitude
+ * @return true when the staging buffer is available.
  */
-void Maps::setWaypoint(double wptLat, double wptLon)
+bool Maps::ensurePngStagingSprite()
 {
-  Maps::destLat = wptLat;
-  Maps::destLon = wptLon;
+    if (Maps::pngStagingSprite.getBuffer() != nullptr)
+        return true;
+
+    Maps::pngStagingSprite.createSprite(mapTileSize, mapTileSize);
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    uint8_t* buf = static_cast<uint8_t*>(Maps::pngStagingSprite.getBuffer());
+    if (buf && ((uint32_t)buf & 0x7F) != 0)
+    {
+        const size_t bufSize = mapTileSize * mapTileSize * 2;
+        uint8_t* alignedBuf = static_cast<uint8_t*>(heap_caps_aligned_alloc(128, bufSize, MALLOC_CAP_SPIRAM));
+        if (alignedBuf)
+            Maps::pngStagingSprite.setBuffer(alignedBuf, mapTileSize, mapTileSize);
+    }
+#endif
+    return Maps::pngStagingSprite.getBuffer() != nullptr;
 }
 
 /**
- * @brief Refresh current map
+ * @brief Predictively decodes the next PNG tile into the staging sprite.
  *
+ * @details Runs only when the render queue is empty. Stages the leading edge tile of
+ *          the next grid (Chebyshev radius tilesGrid/2 + 1) in the movement direction
+ *          (GPS heading while following, drag velocity otherwise) so the next scroll
+ *          crossing can blit it instead of decoding from SD.
  */
- void Maps::updateMap()
- {
-   Maps::oldMapTile = {};
-   Maps::isPosMoved = true;
- }
+void Maps::prefetchPngTile()
+{
+    if (mapSet.vectorMap)
+        return;
+    if (!ensurePngStagingSprite())
+        return;
 
- /**
- * @brief Pan current map
+    float dirTileX = 0.0f;
+    float dirTileY = 0.0f;
+    uint32_t centerTileX;
+    uint32_t centerTileY;
+
+    if (Maps::followGps)
+    {
+        const Gps::GpsSnapshot gpsSnap = gps.getSnapshot();
+        if (gpsSnap.speed < PREFETCH_MIN_SPEED_KMH)
+            return;
+        const float rad = gpsSnap.heading * (float)M_PI / 180.0f;
+        dirTileX = sinf(rad);
+        dirTileY = -cosf(rad);
+        centerTileX = lon2tilex(gpsSnap.longitude, zoomLevel);
+        centerTileY = lat2tiley(gpsSnap.latitude, zoomLevel);
+    }
+    else
+    {
+        if (fabsf(velocityX) < PREFETCH_MIN_DRAG_VELOCITY && fabsf(velocityY) < PREFETCH_MIN_DRAG_VELOCITY)
+            return;
+        dirTileX = velocityX;
+        dirTileY = velocityY;
+        centerTileX = currentMapTile.tilex;
+        centerTileY = currentMapTile.tiley;
+    }
+
+    const int32_t radius = (int32_t)tilesGrid / 2 + 1;
+    const int32_t stepX = (dirTileX > 0.0f) ? radius : ((dirTileX < 0.0f) ? -radius : 0);
+    const int32_t stepY = (dirTileY > 0.0f) ? radius : ((dirTileY < 0.0f) ? -radius : 0);
+    if (stepX == 0 && stepY == 0)
+        return;
+
+    const uint32_t maxIdx = (uint32_t(1u) << zoomLevel) - 1u;
+    const int64_t txi = (int64_t)centerTileX + stepX;
+    const int64_t tyi = (int64_t)centerTileY + stepY;
+    const uint32_t targetX = (uint32_t)std::min<int64_t>(std::max<int64_t>(txi, 0), maxIdx);
+    const uint32_t targetY = (uint32_t)std::min<int64_t>(std::max<int64_t>(tyi, 0), maxIdx);
+
+    const uint32_t targetHash = (uint32_t(zoomLevel) << 28) | (uint32_t(targetX & 0x3FFF) << 14) | uint32_t(targetY & 0x3FFF);
+    if (pngStagingValid && pngStagedHash == targetHash)
+        return;
+
+    if (xSemaphoreTakeRecursive(mapMutex, pdMS_TO_TICKS(100)) != pdTRUE)
+        return;
+
+    if (pngStagingValid && pngStagedHash == targetHash)
+    {
+        xSemaphoreGiveRecursive(mapMutex);
+        return;
+    }
+
+    pngStagingValid = false;
+    pngStagedHash = 0;
+
+    char tilePath[128];
+    snprintf(tilePath, sizeof(tilePath), mapRenderFolder, zoomLevel, targetX, targetY);
+
+    int16_t stageX = 0;
+    int16_t stageY = 0;
+    if (pngStagingSprite.drawPngFile(tilePath, stageX, stageY))
+    {
+        pngStagedHash = targetHash;
+        pngStagingValid = true;
+    }
+
+    xSemaphoreGiveRecursive(mapMutex);
+}
+
+/**
+ * @brief Blits the staged PNG tile if it matches the requested tile hash.
  *
- * @param dx 
- * @param dy
+ * @details Consumes the staging buffer so the next crossing re-stages. Returns false
+ *          when there is no valid staged tile for this position; the caller then falls
+ *          back to a synchronous PNG decode.
  */
- void Maps::panMap(int8_t dx, int8_t dy)
- {
+bool Maps::tryApplyStagedPng(uint32_t tileX, uint32_t tileY, uint8_t zoom, int16_t screenX, int16_t screenY, MapCanvas &map)
+{
+    if (!pngStagingValid)
+    {
+        return false;
+    }
+
+    const uint32_t hash = (uint32_t(zoom) << 28) | (uint32_t(tileX & 0x3FFF) << 14) | uint32_t(tileY & 0x3FFF);
+    if (hash != pngStagedHash)
+    {
+        return false;
+    }
+
+    map.pushImage(screenX, screenY, mapTileSize, mapTileSize, static_cast<uint16_t*>(pngStagingSprite.getBuffer()));
+    pngStagingValid = false;
+    pngStagedHash = 0;
+    return true;
+}
+
+/**
+ * @brief Render a single PNG tile
+ * 
+ * @param tileX X Tile
+ * @param tileY Y Tile
+ * @param zoom Zoom level
+ * @param screenX X PNG position on sprite
+ * @param screenY Y PNG position on sprite
+ * @param map Map sprite
+ */
+void Maps::renderPngTile(uint32_t tileX, uint32_t tileY, uint8_t zoom, int16_t screenX, int16_t screenY, MapCanvas &map)
+{
+    if (tryApplyStagedPng(tileX, tileY, zoom, screenX, screenY, map))
+        return;
+    char tilePath[128];
+    snprintf(tilePath, sizeof(tilePath), mapRenderFolder, zoom, tileX, tileY);
+    if (!map.drawPngFile(tilePath, screenX, screenY))
+    {
+        map.fillRect(screenX, screenY, mapTileSize, mapTileSize, TFT_BLACK);
+        map.drawPngFile(noMapFile, screenX + mapTileSize / 2 - 50, screenY + mapTileSize / 2 - 50);
+    }
+}
+
+/**
+ * @brief Composes the tile sprite into the viewport buffer in the render task.
+ *
+ * @details Runs in the render task (core 0) under the map mutex, only on
+ *          ESP32-S3. Rotates or crops mapTempSprite into mapSprite depending
+ *          on the active mode (GPS follow, manual heading or 3D perspective).
+ *          The GUI only invalidates the LVGL image once MAP_EVENT_DONE is set,
+ *          so the CPU-heavy composition no longer blocks the UI thread. On
+ *          ESP32-P4 composition stays on the GUI thread inside displayMap().
+ */
+void Maps::composeMap()
+{
+    // Sprite-to-sprite composition: no panel transaction, the GUI owns the panel bus.
+    if (Maps::followGps)
+    {
+        const Gps::GpsSnapshot gpsSnap = gps.getSnapshot();
+
+        uint16_t mapHeading = 0;
+        #ifdef ENABLE_COMPASS
+        {
+            int sensorHeading = 0;
+            if (sensorMutex != NULL && xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(5)) == pdTRUE)
+            {
+                sensorHeading = globalSensorData.heading;
+                xSemaphoreGive(sensorMutex);
+            }
+            mapHeading = mapSet.mapRotationComp ? (uint16_t)sensorHeading : gpsSnap.heading;
+        }
+        #else
+            mapHeading = gpsSnap.heading;
+        #endif
+
+        const float lat = gpsSnap.latitude;
+        const float lon = gpsSnap.longitude;
+        const int8_t gridOffset = tilesGrid / 2;
+        Maps::navArrowPosition = Maps::coord2ScreenPos(lon, lat, Maps::zoomLevel, Maps::mapTileSize);
+
+        if (use3DCache)
+            apply3DPerspective(mapHeading);
+        else
+        {
+            Maps::mapTempSprite.setPivot(gridOffset * mapTileSize + Maps::navArrowPosition.posX,
+                                         gridOffset * mapTileSize + Maps::navArrowPosition.posY);
+            Maps::mapSprite.setPivot(mapScrWidth / 2, mapScrHeight / 2);
+            Maps::mapTempSprite.pushRotated(&mapSprite, 360 - mapHeading);
+        }
+    }
+    else
+    {
+        if (manualHeading != 0.0f)
+        {
+            int16_t pivX = tileWidth  / 2 + displayOffsetX;
+            int16_t pivY = tileHeight / 2 + displayOffsetY;
+            Maps::mapTempSprite.setPivot(pivX, pivY);
+            Maps::mapSprite.setPivot(mapScrWidth / 2, mapScrHeight / 2);
+            Maps::mapTempSprite.pushRotated(&mapSprite, 360.0f - manualHeading);
+        }
+        else
+        {
+            int16_t cropX = (tileWidth  - mapScrWidth)  / 2 + displayOffsetX;
+            int16_t cropY = (tileHeight - mapScrHeight) / 2 + displayOffsetY;
+            mapTempSprite.pushSprite(&mapSprite, -cropX, -cropY);
+        }
+    }
+}
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(EXTRA_LARGE_SCREEN)
+
+/**
+ * @brief Copies the visible map window into the panel canvas with a staged row copy.
+ *
+ * @details The sprite to sprite blit leaves the fast memcpy path whenever the
+ *          destination buffer comes from PSRAM and falls back to a per-pixel
+ *          conversion loop, which costs about 57 ns per pixel on every board
+ *          (22 ms for the 800x480 window) and does not fit the GUI budget. This
+ *          copies the cropped window row by row through a small internal RAM
+ *          staging buffer, the same pattern LovyanGFX uses for PSRAM surfaces,
+ *          so each row is a plain memcpy and the stored byte order is kept as
+ *          is. Pixels outside the rasterized grid are left untouched, matching
+ *          the clipping of the blit it replaces.
+ *
+ * @param viewOffsetX Horizontal display offset inside the grid.
+ * @param viewOffsetY Vertical display offset inside the grid.
+ * @return true when the window was copied.
+ */
+bool Maps::composeCropStaged(int16_t viewOffsetX, int16_t viewOffsetY)
+{
+    uint8_t* src = static_cast<uint8_t*>(mapTempSprite.getBuffer());
+    uint8_t* dst = static_cast<uint8_t*>(mapSprite.getBuffer());
+    if (src == nullptr || dst == nullptr)
+        return false;
+
+    const int32_t gridW = (int32_t)tileWidth;
+    const int32_t gridH = (int32_t)tileHeight;
+    const int32_t scrW = (int32_t)mapScrWidth;
+    const int32_t scrH = (int32_t)mapScrHeight;
+    const int32_t srcX = (gridW - scrW) / 2 + viewOffsetX;
+    const int32_t srcY = (gridH - scrH) / 2 + viewOffsetY;
+
+    const int32_t firstCol = (srcX < 0) ? -srcX : 0;
+    const int32_t lastCol = (srcX + scrW > gridW) ? (gridW - srcX) : scrW;
+    const int32_t firstRow = (srcY < 0) ? -srcY : 0;
+    const int32_t lastRow = (srcY + scrH > gridH) ? (gridH - srcY) : scrH;
+    if (firstCol >= lastCol || firstRow >= lastRow)
+        return false;
+
+    const size_t rowBytes = (size_t)(lastCol - firstCol) * 2;
+    static uint8_t* stage = nullptr;
+    static size_t stageSize = 0;
+    if (rowBytes > stageSize)
+    {
+        if (stage != nullptr)
+            heap_caps_free(stage);
+        stage = static_cast<uint8_t*>(heap_caps_malloc(rowBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        stageSize = (stage != nullptr) ? rowBytes : 0;
+    }
+    if (stage == nullptr)
+        return false;
+
+    for (int32_t row = firstRow; row < lastRow; row++)
+    {
+        const uint8_t* srcRow = src + ((size_t)(srcY + row) * (size_t)gridW + (size_t)(srcX + firstCol)) * 2;
+        uint8_t* dstRow = dst + ((size_t)row * (size_t)scrW + (size_t)firstCol) * 2;
+        memcpy(stage, srcRow, rowBytes);
+        memcpy(dstRow, stage, rowBytes);
+    }
+
+    return true;
+}
+#endif
+
+/**
+ * @brief Draws the initial placeholder frame until the map is found.
+ *
+ * @details While no GPS fix is available, pushes mapTempSprite into mapSprite
+ *          once. On ESP32-S3 the composition runs in the render task via
+ *          composeMap() and displayMap() is a no-op. On ESP32-P4 the compose
+ *          stays on the GUI thread to avoid the handshake latency: this method
+ *          applies the full rotation / perspective / crop transform under the
+ *          map mutex, with hysteresis when nothing changed.
+ */
+void Maps::displayMap()
+{
+    if (!Maps::isMapFound)
+    {
+        Maps::mapTempSprite.pushSprite(&mapSprite, 0, 0);
+        return;
+    }
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    if (xSemaphoreTakeRecursive(mapMutex, pdMS_TO_TICKS(50)) != pdTRUE)
+        return;
+
+    mapCanvasParent()->startWrite();
+
+    if (Maps::followGps)
+    {
+        const Gps::GpsSnapshot gpsSnap = gps.getSnapshot();
+
+        uint16_t mapHeading = 0;
+        #ifdef ENABLE_COMPASS
+        {
+            int sensorHeading = 0;
+            if (sensorMutex != NULL && xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(5)) == pdTRUE)
+            {
+                sensorHeading = globalSensorData.heading;
+                xSemaphoreGive(sensorMutex);
+            }
+            mapHeading = mapSet.mapRotationComp ? (uint16_t)sensorHeading : gpsSnap.heading;
+        }
+        #else
+            mapHeading = gpsSnap.heading;
+        #endif
+
+        const float lat = gpsSnap.latitude;
+        const float lon = gpsSnap.longitude;
+        const int8_t gridOffset = tilesGrid / 2;
+        Maps::navArrowPosition = Maps::coord2ScreenPos(lon, lat, Maps::zoomLevel, Maps::mapTileSize);
+
+        if (!Maps::redrawMap)
+        {
+            if (mapHeading == lastRenderedHeading &&
+                navArrowPosition.posX == lastRenderedArrowPos.posX &&
+                navArrowPosition.posY == lastRenderedArrowPos.posY)
+            {
+                mapCanvasParent()->endWrite();
+                xSemaphoreGiveRecursive(mapMutex);
+                return;
+            }
+        }
+        lastRenderedHeading = mapHeading;
+        lastRenderedArrowPos = navArrowPosition;
+
+        if (use3DCache)
+            apply3DPerspective(mapHeading);
+        else
+        {
+            Maps::mapTempSprite.setPivot(gridOffset * mapTileSize + Maps::navArrowPosition.posX,
+                                         gridOffset * mapTileSize + Maps::navArrowPosition.posY);
+            Maps::mapSprite.setPivot(mapScrWidth / 2, mapScrHeight / 2);
+            Maps::mapTempSprite.pushRotated(&mapSprite, 360 - mapHeading);
+        }
+    }
+    else
+    {
+        if (!Maps::redrawMap)
+        {
+            if (displayOffsetX == lastRenderedDisplayOffsetX &&
+                displayOffsetY == lastRenderedDisplayOffsetY &&
+                manualHeading  == lastRenderedManualHeading)
+            {
+                mapCanvasParent()->endWrite();
+                xSemaphoreGiveRecursive(mapMutex);
+                return;
+            }
+        }
+        lastRenderedDisplayOffsetX  = displayOffsetX;
+        lastRenderedDisplayOffsetY  = displayOffsetY;
+        lastRenderedManualHeading   = manualHeading;
+
+        if (manualHeading != 0.0f)
+        {
+            int16_t pivX = tileWidth  / 2 + displayOffsetX;
+            int16_t pivY = tileHeight / 2 + displayOffsetY;
+            Maps::mapTempSprite.setPivot(pivX, pivY);
+            Maps::mapSprite.setPivot(mapScrWidth / 2, mapScrHeight / 2);
+            Maps::mapTempSprite.pushRotated(&mapSprite, 360.0f - manualHeading);
+        }
+        else
+        {
+#if defined(EXTRA_LARGE_SCREEN)
+            if (!composeCropStaged(displayOffsetX, displayOffsetY))
+            {
+                int16_t cropX = (tileWidth  - mapScrWidth)  / 2 + displayOffsetX;
+                int16_t cropY = (tileHeight - mapScrHeight) / 2 + displayOffsetY;
+                mapTempSprite.pushSprite(&mapSprite, -cropX, -cropY);
+            }
+#else
+            int16_t cropX = (tileWidth  - mapScrWidth)  / 2 + displayOffsetX;
+            int16_t cropY = (tileHeight - mapScrHeight) / 2 + displayOffsetY;
+            mapTempSprite.pushSprite(&mapSprite, -cropX, -cropY);
+#endif
+        }
+    }
+
+    Maps::redrawMap = false;
+    mapCanvasParent()->endWrite();
+    xSemaphoreGiveRecursive(mapMutex);
+#endif
+}
+
+/**
+ * @brief Set waypoint coordinates
+ * 
+ * @param wptLat Waypoint latitude
+ * @param wptLon Waypoint longitude
+ */
+void Maps::setWaypoint(float wptLat, float wptLon)
+{
+    Maps::destLat = wptLat;
+    Maps::destLon = wptLon;
+    Maps::hasWaypoint = true;
+}
+
+/**
+ * @brief Returns true when there is an active navigation target (track or waypoint).
+ */
+bool Maps::isNavActive() const
+{
+    if (navCtx.trackData.size() > 0)
+        return true;
+    if (hasWaypoint)
+        return true;
+    return false;
+}
+
+void Maps::update3DCache()
+{
+    use3DCache = mapSet.map3D && mapSet.vectorMap && isNavActive() && !scrolling;
+}
+
+/**
+ * @brief Applies a perspective scanline transform from mapTempSprite to mapSprite.
+ *
+ * @details Reads the 2D tile-space sprite (mapTempSprite), applies heading rotation and
+ *          perspective projection in a single scanline pass, and writes directly into
+ *          mapSprite (the viewport buffer). The GPS position is placed at the lower third
+ *          of the viewport. For each output scanline Y, the corresponding ground-plane Y
+ *          in the source sprite is computed via inverse perspective, then each pixel X is
+ *          sampled by rotating back from heading-up screen space to tile space.
+ *
+ * @param heading  Current map heading in degrees (0 = north up, 90 = east up).
+ */
+void Maps::apply3DPerspective(uint16_t heading)
+{
+    uint16_t* src = static_cast<uint16_t*>(mapTempSprite.getBuffer());
+    uint16_t* dst = static_cast<uint16_t*>(mapSprite.getBuffer());
+    if (!src || !dst)
+        return;
+
+    const int64_t p3dMarkUs = esp_timer_get_time();
+    const int srcW = (int)(mapTempSprite.bufferLength() / (tileHeight * 2));
+    const int srcH = (int)tileHeight;
+    const int dstW = (int)mapScrWidth;
+    const int dstH = (int)mapScrHeight;
+    const int dstStride = (int)(mapSprite.bufferLength() / (mapScrHeight * 2));
+
+    // GPS position in tile-space (center of the tile grid)
+    const int8_t gridOffset = tilesGrid / 2;
+    const int gpsTileX = gridOffset * mapTileSize + (int)navArrowPosition.posX;
+    const int gpsTileY = gridOffset * mapTileSize + (int)navArrowPosition.posY;
+
+    // GPS lands at lower third of the viewport; shift up when climb overlay visible
+    int gpsScreenY = dstH * 3 / 4 - mapClimbShift;
+
+    // Heading rotation: rotate tile-space coords so heading points up
+    const float headingRad = static_cast<float>(heading) * (static_cast<float>(M_PI) / 180.0f);
+    const float cosH = lutInit ? cosLUT(headingRad) : cosf(headingRad);
+    const float sinH = lutInit ? sinLUT(headingRad) : sinf(headingRad);
+
+    // Perspective parameters: horizon at top quarter of screen
+    const int horizonScreenY = dstH / 5;
+
+    // Sky color: soft blue ~#A8C8E8 (byte-swapped for direct buffer write)
+    const uint16_t skyColor = 0x5DAE;
+
+    const float halfW = static_cast<float>(dstW) * 0.5f;
+    const float invSpan = 1.0f / static_cast<float>(gpsScreenY - horizonScreenY);
+
+    for (int y = 0; y < dstH; y++)
+    {
+        uint16_t* dstRow = dst + y * dstStride;
+
+        if (y <= horizonScreenY)
+        {
+            for (int x = 0; x < dstW; x++)
+                dstRow[x] = skyColor;
+            continue;
+        }
+
+        // t=0 at horizon, t=1 at GPS screen position
+        float t = static_cast<float>(y - horizonScreenY) * invSpan;
+
+        const float invScale = tiltCos / t;
+
+        // Positive srcRelY = ahead (up in heading-up view = forward direction)
+        float srcRelY = (focalLength * invScale) * (1.0f - t) / t;
+
+        // sx/sy are linear in x; accumulate in Q16 fixed point so the inner loop
+        // drops the per-pixel division, multiplies and float->int conversions.
+        const float dsxF = invScale * cosH;
+        const float dsyF = invScale * sinH;
+
+        const float sxStart = static_cast<float>(gpsTileX) + (-halfW * invScale) * cosH + srcRelY * sinH;
+        const float syStart = static_cast<float>(gpsTileY) - ((halfW * invScale) * sinH + srcRelY * cosH);
+
+        const float CLAMP = 30000.0f;
+        float sxC = fmaxf(-CLAMP, fminf(CLAMP, sxStart));
+        float syC = fmaxf(-CLAMP, fminf(CLAMP, syStart));
+
+        int32_t sxFix = static_cast<int32_t>(sxC * 65536.0f);
+        int32_t syFix = static_cast<int32_t>(syC * 65536.0f);
+        const int32_t dsxFix = static_cast<int32_t>(dsxF * 65536.0f);
+        const int32_t dsyFix = static_cast<int32_t>(dsyF * 65536.0f);
+
+        for (int x = 0; x < dstW; x++)
+        {
+            int sx = sxFix >> 16;
+            int sy = syFix >> 16;
+
+            if ((uint32_t)sx < (uint32_t)srcW && (uint32_t)sy < (uint32_t)srcH)
+                dstRow[x] = src[sy * srcW + sx];
+            else
+                dstRow[x] = skyColor;
+
+            sxFix += dsxFix;
+            syFix += dsyFix;
+        }
+    }
+
+    ESP_LOGI(TAG, "P3D %.1fms", (esp_timer_get_time() - p3dMarkUs) / 1000.0);
+}
+
+/**
+ * @brief Marks the map for a full redraw on the next render cycle.
+ *
+ * @details Clears the cached tile reference, forces the vector layers to
+ *          re-render and refreshes the 3D cache state. Called when the map
+ *          content needs to be rebuilt (e.g. track or mode changes).
+ */
+void Maps::updateMap()
+{
+    Maps::oldMapTile = {};
+    vectorNeedsRender = true;
+    update3DCache();
+}
+
+/**
+ * @brief Panning map by tile offsets
+ * 
+ * @param dx X scroll offset
+ * @param dy Y scroll offset
+ */
+void Maps::panMap(int8_t dx, int8_t dy)
+{
     Maps::currentMapTile.tilex += dx;
     Maps::currentMapTile.tiley += dy;
-    Maps::currentMapTile.lon = Maps::tilex2lon(Maps::currentMapTile.tilex, Maps::currentMapTile.zoom);
-    Maps::currentMapTile.lat = Maps::tiley2lat(Maps::currentMapTile.tiley, Maps::currentMapTile.zoom);
- }
+}
 
 /**
- * @brief Center map on current GPS location
- *
- * @param lat -> GPS Latitude 
- * @param lon -> GPS Longitude
+ * @brief Center map on GPS position
+ * 
+ * @param lat GPS Latitude
+ * @param lon GPS Longitude
  */
- void Maps::centerOnGps(double lat, double lon)
- {
-  Maps::followGps = true;
-  Maps::currentMapTile.tilex = Maps::lon2tilex(lon, Maps::currentMapTile.zoom);
-  Maps::currentMapTile.tiley = Maps::lat2tiley(lat, Maps::currentMapTile.zoom);
-  Maps::currentMapTile.lat = lat;
-  Maps::currentMapTile.lon = lon;
- }
+void Maps::centerOnGps(float lat, float lon)
+{
+    Maps::followGps = true;
+    scrolling = false;
+    Maps::currentMapTile.zoom = Maps::zoomLevel;
+    Maps::currentMapTile.tilex = Maps::lon2tilex(lon, Maps::currentMapTile.zoom);
+    Maps::currentMapTile.tiley = Maps::lat2tiley(lat, Maps::currentMapTile.zoom);
+    Maps::currentMapTile.lat = lat;
+    Maps::currentMapTile.lon = lon;
+    manualHeading = 0.0f;
+    lastRenderedManualHeading = 0.0f;
+    resetScrollState();
+}
 
 /**
- * @brief Smooth scroll current map
- *
- * @param dx 
- * @param dy
+ * @brief Reset all scroll offsets
  */
- void Maps::scrollMap(int16_t dx, int16_t dy)
- {
-  const float inertia = 0.5f;  
-  const float friction = 0.95f;  
-  const float maxSpeed = 10.0f;
+void Maps::resetScrollState()
+{
+    tileX = 0;
+    tileY = 0;
+    lastTileX = 0;
+    lastTileY = 0;
+    offsetX = 0;
+    offsetY = 0;
+    displayOffsetX = 0;
+    displayOffsetY = 0;
+    pendingDx = 0;
+    pendingDy = 0;
+    velocityX = 0;
+    velocityY = 0;
+    vectorDeferred = false;
+    vectorPending = false;
+    vectorSteps.clear();
+}
 
-  static float speedX = 0.0f, speedY = 0.0f;
+/**
+ * @brief Smooth scroll the map
+ * 
+ * @param dx X scroll offset
+ * @param dy Y scroll offset
+ */
+void Maps::scrollMap(int16_t dx, int16_t dy)
+{
+    if (manualHeading != 0.0f)
+    {
+        float rad = manualHeading * (float)M_PI / 180.0f;
+        float c = lutInit ? cosLUT(rad) : cosf(rad);
+        float s = lutInit ? sinLUT(rad) : sinf(rad);
+        float dxR = (float)dx * c - (float)dy * s;
+        float dyR = (float)dx * s + (float)dy * c;
+        dx = (int16_t)dxR;
+        dy = (int16_t)dyR;
+    }
+    pendingDx += dx;
+    pendingDy += dy;
+    scrolling = true;
 
-  speedX = (speedX + dx) * inertia;
-  speedY = (speedY + dy) * inertia;
+#if defined(EXTRA_LARGE_SCREEN)
+    if (xSemaphoreTakeRecursive(mapMutex, pdMS_TO_TICKS(200)) != pdTRUE)
+        return;
+#else
+    if (xSemaphoreTakeRecursive(mapMutex, pdMS_TO_TICKS(10)) != pdTRUE)
+    {
+        return;
+    }
+#endif
 
-  speedX *= friction;
-  speedY *= friction;
+    dx = pendingDx;
+    dy = pendingDy;
+    pendingDx = 0;
+    pendingDy = 0;
 
-  if (fabs(speedX) > maxSpeed) speedX = (speedX > 0) ? maxSpeed : -maxSpeed;
-  if (fabs(speedY) > maxSpeed) speedY = (speedY > 0) ? maxSpeed : -maxSpeed;
-   
-  Maps::offsetX += (int16_t)speedX;
-  Maps::offsetY += (int16_t)speedY;
+    if (dx != 0 || dy != 0)
+    {
+        const int16_t threshold = 128;
+        // Elastic factor: reduces movement as we approach or exceed the threshold
+        float factorX = 1.0f;
+        float factorY = 1.0f;
+        
+        if (abs(Maps::offsetX) > threshold / 2)
+            factorX = 1.0f - (float)abs(Maps::offsetX) / (float)tileWidth;
+        if (abs(Maps::offsetY) > threshold / 2)
+            factorY = 1.0f - (float)abs(Maps::offsetY) / (float)tileHeight;
 
-  // Maps::offsetX += (int16_t)dx;
-  // Maps::offsetY += (int16_t)dy;
+        Maps::offsetX += (int16_t)((float)dx * factorX);
+        Maps::offsetY += (int16_t)((float)dy * factorY);
+        Maps::followGps = false;
+    }
 
-  Maps::scrollUpdated = false;
-  Maps::followGps = false;
+    const int16_t maxOffsetX = (tileWidth - mapScrWidth) / 2 - 5;
+    const int16_t maxOffsetY = (tileHeight - mapScrHeight) / 2 - 5;
 
-  if (Maps::offsetX <= -Maps::scrollThreshold) 
-  {
-      Maps::tileX--;  
-      Maps::offsetX += Maps::renderMapTileSize;  
-      Maps::scrollUpdated = true;
-  }
-  else if (offsetX >= Maps::scrollThreshold)
-  {
-      Maps::tileX++;  
-      Maps::offsetX -= Maps::renderMapTileSize;
-      Maps::scrollUpdated = true;
-  }
+    if (Maps::offsetX > maxOffsetX)
+        Maps::offsetX = maxOffsetX;
+    if (Maps::offsetX < -maxOffsetX)
+        Maps::offsetX = -maxOffsetX;
+    if (Maps::offsetY > maxOffsetY)
+        Maps::offsetY = maxOffsetY;
+    if (Maps::offsetY < -maxOffsetY)
+        Maps::offsetY = -maxOffsetY;
 
-  if (Maps::offsetY <= -Maps::scrollThreshold)
-  {
-      Maps::tileY--; 
-      Maps::offsetY += Maps::renderMapTileSize;
-      Maps::scrollUpdated = true;
-  } 
-  else if (Maps::offsetY >= Maps::scrollThreshold)
-  {
-      Maps::tileY++;  
-      Maps::offsetY -= Maps::renderMapTileSize;
-      Maps::scrollUpdated = true;
-  }
+    scrollUpdated = false;
+    #ifdef T4_S3
+        const int16_t threshold = 160;
+    #else
+        const int16_t threshold = 128;
+    #endif
+    const int16_t tileSize = Maps::mapTileSize;
 
-  if (Maps::scrollUpdated)
-  {
-    int8_t deltaTileX = Maps::tileX - Maps::lastTileX;
-    int8_t deltaTileY = Maps::tileY - Maps::lastTileY;
-    Maps::panMap(deltaTileX, deltaTileY);
-    Maps::preloadTiles(deltaTileX, deltaTileY);
-    Maps::lastTileX = Maps::tileX;
-    Maps::lastTileY = Maps::tileY;
-  }
- }
+    while (Maps::offsetX <= -threshold)
+    {
+        tileX--;
+        Maps::offsetX += tileSize;
+        scrollUpdated = true;
+    }
+    while (Maps::offsetX >= threshold)
+    {
+        tileX++;
+        Maps::offsetX -= tileSize;
+        scrollUpdated = true;
+    }
 
- /**
- * @brief Preload Tiles for map scrolling
+    while (Maps::offsetY <= -threshold)
+    {
+        tileY--;
+        Maps::offsetY += tileSize;
+        scrollUpdated = true;
+    }
+    while (Maps::offsetY >= threshold)
+    {
+        tileY++;
+        Maps::offsetY -= tileSize;
+        scrollUpdated = true;
+    }
+
+    if (scrollUpdated)
+    {
+        const int8_t deltaTileX = tileX - lastTileX;
+        const int8_t deltaTileY = tileY - lastTileY;
+        Maps::panMap(deltaTileX, deltaTileY);
+
+        if (!mapSet.vectorMap)
+        {
+            const bool singleStep = (abs(deltaTileX) == 1 && deltaTileY == 0) ||
+                                    (abs(deltaTileY) == 1 && deltaTileX == 0);
+            if (singleStep && pendingTiles.empty())
+                Maps::preloadTiles(deltaTileX, deltaTileY);
+            else
+                generateMap(zoomLevel);
+        }
+        else
+        {
+            const bool axial = (deltaTileX == 0) != (deltaTileY == 0);
+            const int8_t stepDirX = deltaTileX > 0 ? 1 : (deltaTileX < 0 ? -1 : 0);
+            const int8_t stepDirY = deltaTileY > 0 ? 1 : (deltaTileY < 0 ? -1 : 0);
+            const uint8_t stepCount = (uint8_t)(abs(deltaTileX) + abs(deltaTileY));
+            const bool sequenceBusy = vectorPending ||
+                                       !pendingTiles.empty() ||
+                                       !vectorSteps.empty();
+            const bool sameDirection = !sequenceBusy ||
+                                       (vectorDirX == stepDirX &&
+                                        vectorDirY == stepDirY);
+            if (axial && stepCount > 0 && !inertia && !followGps && sameDirection)
+            {
+                Maps::preloadVectorTiles(stepDirX, stepDirY, stepCount);
+            }
+            else
+            {
+                const int16_t marginX = (tileWidth - mapScrWidth) / 2 - threshold;
+                const int16_t marginY = (tileHeight - mapScrHeight) / 2 - threshold;
+                const int16_t deferredX = offsetX + (tileX - lastTileX) * mapTileSize;
+                const int16_t deferredY = offsetY + (tileY - lastTileY) * mapTileSize;
+                const bool exceedsMargin = abs(deferredX) > marginX || abs(deferredY) > marginY;
+
+                // During inertia the re-render is postponed even past the grid margin (the stale
+                // edge is tolerated until the flick stops) so the grid is not re-rasterized on every
+                // crossing. A finger drag is slow enough to re-render when the margin is exceeded.
+                if (scrolling && (inertia || !exceedsMargin))
+                    vectorDeferred = true;
+                else
+                {
+                    vectorPending = false;
+                    vectorSteps.clear();
+                    pendingTiles.clear();
+                    pendingTilesNotEmpty = false;
+                    vectorDeferred = false;
+                    updateMap();
+                    generateMap(zoomLevel);
+                }
+            }
+        }
+
+        Maps::redrawMap = true;
+    }
+
+    if (pendingTiles.empty() && vectorSteps.empty() && !vectorDeferred)
+    {
+        displayOffsetX = offsetX;
+        displayOffsetY = offsetY;
+        lastTileX = tileX;
+        lastTileY = tileY;
+    }
+    else
+    {
+        // When rendering is pending (after a swap) or deferred, we stay at the virtual relative
+        // position to avoid jumping until the new grid is complete.
+        displayOffsetX = offsetX + (tileX - lastTileX) * mapTileSize;
+        displayOffsetY = offsetY + (tileY - lastTileY) * mapTileSize;
+    }
+
+    xSemaphoreGiveRecursive(mapMutex);
+}
+
+/**
+ * @brief Flush a deferred vector re-render once the gesture settles.
  *
- * @param dirX
- * @param dirY
+ * @details During an active drag or inertia, scrollMap() postpones the vector grid re-render and
+ *          keeps showing the already rasterized sprite shifted via displayOffset. This consolidates
+ *          the pending re-render at the new center once the movement stops (release or inertia end).
+ */
+void Maps::commitScroll()
+{
+    scrolling = false;
+
+    if (!vectorDeferred)
+        return;
+
+    // The render task holds mapMutex for a whole band, so 10 ms drops the deferred re-render.
+    if (xSemaphoreTakeRecursive(mapMutex, pdMS_TO_TICKS(200)) != pdTRUE)
+        return;
+
+    if (vectorPending || !vectorSteps.empty())
+    {
+        vectorPending = false;
+        vectorSteps.clear();
+        pendingTiles.clear();
+        pendingTilesNotEmpty = false;
+    }
+    vectorDeferred = false;
+    updateMap();
+    generateMap(zoomLevel);
+    Maps::redrawMap = true;
+
+    xSemaphoreGiveRecursive(mapMutex);
+}
+
+/**
+ * @brief Shifts the vector map sprite by one tile in one axis.
+ *
+ * @details On the ESP32-P4 the carry-over region is copied out-of-place into a
+ *          second PSRAM buffer with a single non-blocking PPA SRM transaction
+ *          (no overlap, so it is safe). The copy runs on the PPA's own DMA while
+ *          the render task decodes the incoming band, so the transfer is hidden
+ *          behind the CPU-bound work instead of adding to the step. The vacated
+ *          border is cleared with a PPA fill, the sprite is switched to the
+ *          second buffer, and the caller waits for the SRM before painting over
+ *          the copied region. Falls back to the LGFX scroll on the other targets
+ *          or whenever the second buffer or the SRM client is unavailable.
+ *
+ * @param shiftX Pixel shift in X (0 for a vertical scroll).
+ * @param shiftY Pixel shift in Y (0 for a horizontal scroll).
+ */
+void Maps::scrollVectorSprite(int16_t shiftX, int16_t shiftY)
+{
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    uint8_t* cur = static_cast<uint8_t*>(mapTempSprite.getBuffer());
+    uint8_t* dst = nullptr;
+    if (mapTempBufs[0] && mapTempBufs[1])
+    {
+        if (cur == mapTempBufs[0])
+            dst = mapTempBufs[1];
+        else if (cur == mapTempBufs[1])
+            dst = mapTempBufs[0];
+    }
+    if (dst && ppaSrmClient)
+    {
+        // Never touch the inactive buffer while a previous copy is still running.
+        while (srmInFlight)
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+
+        const int16_t w = (int16_t)tileWidth;
+        const int16_t h = (int16_t)tileHeight;
+        const int16_t ts = (int16_t)mapTileSize;
+        int16_t srcX = 0, srcY = 0, dstX = 0, dstY = 0;
+        uint32_t copyW = 0, copyH = 0;
+        if (shiftX != 0)
+        {
+            copyW = (uint32_t)(w - abs(shiftX));
+            copyH = (uint32_t)h;
+            srcX = (shiftX < 0) ? (int16_t)(-shiftX) : 0;
+            dstX = (shiftX < 0) ? 0 : shiftX;
+        }
+        else
+        {
+            copyH = (uint32_t)(h - abs(shiftY));
+            copyW = (uint32_t)w;
+            srcY = (shiftY < 0) ? (int16_t)(-shiftY) : 0;
+            dstY = (shiftY < 0) ? 0 : shiftY;
+        }
+
+        ppa_srm_oper_config_t srm = {};
+        srm.in.buffer = cur;
+        srm.in.pic_w = (uint32_t)w;
+        srm.in.pic_h = (uint32_t)h;
+        srm.in.block_w = copyW;
+        srm.in.block_h = copyH;
+        srm.in.block_offset_x = (uint32_t)srcX;
+        srm.in.block_offset_y = (uint32_t)srcY;
+        srm.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+        srm.out.buffer = dst;
+        srm.out.buffer_size = (uint32_t)w * (uint32_t)h * 2;
+        srm.out.pic_w = (uint32_t)w;
+        srm.out.pic_h = (uint32_t)h;
+        srm.out.block_offset_x = (uint32_t)dstX;
+        srm.out.block_offset_y = (uint32_t)dstY;
+        srm.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+        srm.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
+        srm.scale_x = 1.0f;
+        srm.scale_y = 1.0f;
+        srm.mode = PPA_TRANS_MODE_NON_BLOCKING;
+        srm.user_data = (void*)&srmInFlight;
+        // Both DMA endpoints need their cache lines resolved first: the source rows the SRM
+        // reads have to be written back, and every stale line of the destination has to be
+        // dropped, not just the vacated band, or a later write-back of those lines lands on
+        // top of the freshly copied pixels. The destination is rewritten in full by this
+        // copy plus the band fill, so dropping all of it is safe.
+        esp_cache_msync(cur + (size_t)srcY * (size_t)w * 2, (size_t)copyH * (size_t)w * 2,
+                        ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+        esp_cache_msync(dst, (uint32_t)w * (uint32_t)h * 2,
+                        ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+        srmWaiterHandle = xTaskGetCurrentTaskHandle();
+        srmInFlight = true;
+        if (ppa_do_scale_rotate_mirror(ppaSrmClient, &srm) == ESP_OK)
+        {
+            // Clear the vacated border before the incoming band is painted on it.
+            ppa_fill_oper_config_t fill = {};
+            fill.fill_argb_color.val = spriteColorToArgb8888(mapBackgroundColor);
+            fill.out.buffer = dst;
+            fill.out.buffer_size = (uint32_t)w * (uint32_t)h * 2;
+            fill.out.pic_w = (uint32_t)w;
+            fill.out.pic_h = (uint32_t)h;
+            fill.out.block_offset_x = (shiftX != 0) ? ((shiftX < 0) ? (uint32_t)(w - ts) : 0) : 0;
+            fill.out.block_offset_y = (shiftY != 0) ? ((shiftY < 0) ? (uint32_t)(h - ts) : 0) : 0;
+            fill.out.fill_cm = PPA_FILL_COLOR_MODE_RGB565;
+            fill.fill_block_w = (shiftX != 0) ? (uint32_t)ts : (uint32_t)w;
+            fill.fill_block_h = (shiftY != 0) ? (uint32_t)ts : (uint32_t)h;
+            fill.mode = PPA_TRANS_MODE_BLOCKING;
+            ppa_do_fill(ppaFillClient, &fill);
+            // The fill is a DMA write too, so the destination holds no dirty CPU line to flush.
+
+            mapTempSprite.setBuffer(dst, w, h);
+            return;
+        }
+        srmInFlight = false;
+    }
+#endif
+    if (shiftX != 0)
+        mapTempSprite.scroll(shiftX, 0);
+    else
+        mapTempSprite.scroll(0, shiftY);
+}
+
+/**
+ * @brief Queue one incoming vector-map border for incremental rendering.
+ *
+ * @param centerTileIdxX Center tile X after the incremental step.
+ * @param centerTileIdxY Center tile Y after the incremental step.
+ * @param dirX X pan direction (-1, 0, +1).
+ * @param dirY Y pan direction (-1, 0, +1).
+ */
+void Maps::queueVectorStep(uint32_t centerTileIdxX, uint32_t centerTileIdxY,
+                           int8_t dirX, int8_t dirY)
+{
+    const int16_t tileSize = mapTileSize;
+    const int8_t gridOffset = tilesGrid / 2;
+    const int32_t tlX = (int32_t)centerTileIdxX - gridOffset;
+    const int32_t tlY = (int32_t)centerTileIdxY - gridOffset;
+    VectorStep step;
+    step.dirX = dirX;
+    step.dirY = dirY;
+    step.tiles.reserve(tilesGrid);
+
+    if (dirX != 0)
+    {
+        const int gx = (dirX > 0) ? (tilesGrid - 1) : 0;
+        const uint32_t tx = (uint32_t)(tlX + gx);
+        for (int gy = 0; gy < tilesGrid; gy++)
+            step.tiles.push_back({tx, (uint32_t)(tlY + gy),
+                                  (int16_t)(gx * tileSize), (int16_t)(gy * tileSize), TILE_NAV});
+    }
+    else
+    {
+        const int gy = (dirY > 0) ? (tilesGrid - 1) : 0;
+        const uint32_t ty = (uint32_t)(tlY + gy);
+        for (int gx = 0; gx < tilesGrid; gx++)
+            step.tiles.push_back({(uint32_t)(tlX + gx), ty,
+                                  (int16_t)(gx * tileSize), (int16_t)(gy * tileSize), TILE_NAV});
+    }
+
+    vectorSteps.push_back(std::move(step));
+}
+
+/**
+ * @brief Queue one or more axial vector-map steps.
+ *
+ * @details Keeps the already rasterized map pixels and queues only the incoming border of each
+ *          step. The same incremental path is shared by P4 and S3.
+ *
+ * @param dirX X pan direction (-1, 0, +1).
+ * @param dirY Y pan direction (-1, 0, +1).
+ * @param stepCount Number of consecutive steps to queue.
+ */
+void Maps::preloadVectorTiles(int8_t dirX, int8_t dirY, uint8_t stepCount)
+{
+    const int8_t gridOffset = tilesGrid / 2;
+    const uint32_t centerTileIdxX = Maps::currentMapTile.tilex;
+    const uint32_t centerTileIdxY = Maps::currentMapTile.tiley;
+    const int32_t tlX = (int32_t)centerTileIdxX - gridOffset;
+    const int32_t tlY = (int32_t)centerTileIdxY - gridOffset;
+    mapTlX = (float)tlX;
+    mapTlY = (float)tlY;
+    Maps::oldMapTile.tilex = centerTileIdxX;
+    Maps::oldMapTile.tiley = centerTileIdxY;
+    Maps::oldMapTile.zoom  = Maps::zoomLevel;
+
+    Maps::totalBounds = getTileBounds((uint32_t)tlX, (uint32_t)tlY, Maps::zoomLevel);
+    const tileBounds brBounds = getTileBounds((uint32_t)(tlX + tilesGrid - 1),
+                                               (uint32_t)(tlY + tilesGrid - 1), Maps::zoomLevel);
+    if (brBounds.lat_min < totalBounds.lat_min)
+        totalBounds.lat_min = brBounds.lat_min;
+    if (brBounds.lat_max > totalBounds.lat_max)
+        totalBounds.lat_max = brBounds.lat_max;
+    if (brBounds.lon_min < totalBounds.lon_min)
+        totalBounds.lon_min = brBounds.lon_min;
+    if (brBounds.lon_max > totalBounds.lon_max)
+        totalBounds.lon_max = brBounds.lon_max;
+
+    if (Maps::isMapFound && Maps::isCoordInBounds(Maps::destLat, Maps::destLon, Maps::totalBounds))
+        Maps::coords2map(Maps::destLat, Maps::destLon, Maps::totalBounds, &wptPosX, &wptPosY);
+    else
+    {
+        Maps::wptPosX = -1;
+        Maps::wptPosY = -1;
+    }
+
+    const int32_t firstCenterX = (int32_t)centerTileIdxX - dirX * stepCount;
+    const int32_t firstCenterY = (int32_t)centerTileIdxY - dirY * stepCount;
+    for (uint8_t step = 1; step <= stepCount; step++)
+    {
+        const uint32_t stepCenterX = (uint32_t)(firstCenterX + dirX * step);
+        const uint32_t stepCenterY = (uint32_t)(firstCenterY + dirY * step);
+        queueVectorStep(stepCenterX, stepCenterY, dirX, dirY);
+    }
+
+    vectorDirX = dirX;
+    vectorDirY = dirY;
+    vectorPending = true;
+    pendingTilesNotEmpty = true;
+    vectorDeferred = false;
+    redrawMap = true;
+    xEventGroupClearBits(mapEventGroup, MAP_EVENT_DONE | MAP_EVENT_ERROR);
+    xEventGroupSetBits(mapEventGroup, MAP_EVENT_START);
+}
+
+/**
+ * @brief Incrementally scroll the PNG grid by one tile row or column.
+ *
+ * @details Shifts the already rendered sprite one tile in the pan direction and loads only the
+ *          incoming edge tiles from SD instead of re-reading the whole grid. Advances the grid
+ *          anchor (mapTlX/mapTlY, oldMapTile) to the new top-left, recomputes totalBounds
+ *          from the grid corners, repositions the waypoint and redraws the track.
+ *
+ * @param dirX X pan direction (-1, 0, +1).
+ * @param dirY Y pan direction (-1, 0, +1).
  */
 void Maps::preloadTiles(int8_t dirX, int8_t dirY)
 {
-  int16_t preloadWidth = (dirX != 0) ? renderMapTileSize : renderMapTileSize * 2;
-  int16_t preloadHeight = (dirY != 0) ? renderMapTileSize : renderMapTileSize * 2;
+    const int16_t tileSize = mapTileSize;
+    const int8_t gridOffset = tilesGrid / 2;
 
-  TFT_eSprite preloadSprite = TFT_eSprite(&tft);
-  preloadSprite.createSprite(preloadWidth, preloadHeight);
+    const uint32_t centerTileIdxX = Maps::currentMapTile.tilex;
+    const uint32_t centerTileIdxY = Maps::currentMapTile.tiley;
+    const int32_t tlX = (int32_t)centerTileIdxX - gridOffset;
+    const int32_t tlY = (int32_t)centerTileIdxY - gridOffset;
 
-  int16_t startX = tileX + dirX;
-  int16_t startY = tileY + dirY;
+    if (dirX != 0)
+        mapTempSprite.scroll(-dirX * tileSize, 0);
+    else if (dirY != 0)
+        mapTempSprite.scroll(0, -dirY * tileSize);
 
-  for (int8_t i = 0; i < 2; ++i) 
-  {
-    int16_t tileToLoadX = startX + ((dirX == 0) ? i - 1 : 0);
-    int16_t tileToLoadY = startY + ((dirY == 0) ? i - 1 : 0);
+    mapTlX = (float)tlX;
+    mapTlY = (float)tlY;
+    Maps::oldMapTile.tilex = centerTileIdxX;
+    Maps::oldMapTile.tiley = centerTileIdxY;
+    Maps::oldMapTile.zoom  = Maps::zoomLevel;
 
-    Maps::roundMapTile = Maps::getMapTile(
-      Maps::currentMapTile.lon,
-      Maps::currentMapTile.lat,
-      Maps::zoomLevel,
-      tileToLoadX,
-      tileToLoadY
-    );
-
-    bool foundTile = preloadSprite.drawPngFile(
-      Maps::roundMapTile.file,
-      (dirX != 0) ? i * renderMapTileSize : 0,
-      (dirY != 0) ? i * renderMapTileSize : 0
-    );
-
-    if (!foundTile)
+    bool centerFound = false;
+    if (dirX != 0)
     {
-      preloadSprite.fillRect(
-        (dirX != 0) ? i * renderMapTileSize : 0,
-        (dirY != 0) ? i * renderMapTileSize : 0,
-        renderMapTileSize,
-        renderMapTileSize,
-        TFT_LIGHTGREY
-      );
+        const int gx = (dirX > 0) ? (tilesGrid - 1) : 0;
+        for (int gy = 0; gy < tilesGrid; gy++)
+            loadPngTileIntoSprite(tlX, tlY, gx, gy, centerTileIdxX, centerTileIdxY, Maps::zoomLevel, centerFound);
     }
-  }
-
-  if (dirX != 0)
-  {
-    mapTempSprite.scroll(dirX * renderMapTileSize, 0);
-    mapTempSprite.pushImage(
-      (dirX > 0 ? renderMapTileSize * 2 : 0),
-      0,
-      preloadWidth,
-      preloadHeight,
-      preloadSprite.frameBuffer(0)
-    );
-    }
-    else if (dirY != 0) 
+    else if (dirY != 0)
     {
-      mapTempSprite.scroll(0, dirY * renderMapTileSize);
-      mapTempSprite.pushImage(
-        0,
-        (dirY > 0 ? renderMapTileSize * 2 : 0),
-        preloadWidth,
-        preloadHeight,
-        preloadSprite.frameBuffer(0)
-      );
+        const int gy = (dirY > 0) ? (tilesGrid - 1) : 0;
+        for (int gx = 0; gx < tilesGrid; gx++)
+            loadPngTileIntoSprite(tlX, tlY, gx, gy, centerTileIdxX, centerTileIdxY, Maps::zoomLevel, centerFound);
+    }
+    (void)centerFound;
+
+    Maps::totalBounds = getTileBounds((uint32_t)tlX, (uint32_t)tlY, Maps::zoomLevel);
+    const tileBounds brBounds = getTileBounds((uint32_t)(tlX + tilesGrid - 1), (uint32_t)(tlY + tilesGrid - 1), Maps::zoomLevel);
+    if (brBounds.lat_min < totalBounds.lat_min)
+        totalBounds.lat_min = brBounds.lat_min;
+    if (brBounds.lat_max > totalBounds.lat_max)
+        totalBounds.lat_max = brBounds.lat_max;
+    if (brBounds.lon_min < totalBounds.lon_min)
+        totalBounds.lon_min = brBounds.lon_min;
+    if (brBounds.lon_max > totalBounds.lon_max)
+        totalBounds.lon_max = brBounds.lon_max;
+
+    if (Maps::isMapFound && Maps::isCoordInBounds(Maps::destLat, Maps::destLon, Maps::totalBounds))
+        Maps::coords2map(Maps::destLat, Maps::destLon, Maps::totalBounds, &wptPosX, &wptPosY);
+    else
+    {
+        Maps::wptPosX = -1;
+        Maps::wptPosY = -1;
     }
 
-    preloadSprite.deleteSprite();
+    drawTrack(mapTempSprite);
+    drawWaypoint(mapTempSprite);
+    redrawMap = true;
+    xEventGroupSetBits(mapEventGroup, MAP_EVENT_DONE);
+}
+
+/**
+ * @brief Returns the LOD (Level of Detail) skip threshold in pixels for the given zoom level.
+ *
+ * @details Used by renderVectorLine() and renderVectorPolygon() to skip coordinate pairs
+ *          that are too close together to be visually relevant at the current zoom. While the
+ *          renderer is behind the finger during a fast drag (aggressiveLod) the threshold is
+ *          roughly doubled so fewer vertices are painted.
+ *
+ * @param zoom Current map zoom level.
+ * @return Pixel distance threshold below which coordinates are skipped.
+ */
+static int16_t getLODThreshold(uint8_t zoom)
+{
+    const int16_t base = (zoom <= 12) ? 3 : (zoom <= 14) ? 2 : 1;
+    return aggressiveLod ? base * 2 + 1 : base;
+}
+
+static uint32_t getPolygonAreaCullThreshold(uint8_t zoom)
+{
+    if (zoom <= 12)
+        return 256;
+    if (zoom <= 15)
+        return 64;
+    return 0;
+}
+
+/**
+ * @brief Darken a color
+ * 
+ * @param color 
+ * @param amount Dark amount
+ * @return uint16_t Darken color
+ */
+uint16_t Maps::darkenRGB565(const uint16_t color, const float amount)
+{
+    // Integer-only fast path: precomputed factor avoids float in hot path
+    static uint16_t lastInColor = 0;
+    static uint16_t lastFactor = 0;
+    static uint16_t lastOutColor = 0;
+
+    uint16_t factor = (uint16_t)((int)((1.0f - amount) * 256.0f));
+
+    if (color == lastInColor && factor == lastFactor)
+        return lastOutColor;
+
+    uint8_t r = (color >> 11) & 0x1F;
+    uint8_t g = (color >> 5) & 0x3F;
+    uint8_t b = color & 0x1F;
+    r = (uint8_t)((r * factor) >> 8);
+    g = (uint8_t)((g * factor) >> 8);
+    b = (uint8_t)((b * factor) >> 8);
+    
+    lastInColor = color;
+    lastFactor = factor;
+    lastOutColor = ((r << 11) | (g << 5) | b);
+    return lastOutColor;
+}
+
+/**
+ * @brief Fills a polygon (including shapes with holes/rings) using the Scanline AEL algorithm.
+ * 
+ * @details This function implements the Active Edge List (AEL) algorithm to rasterize convex, 
+ *          concave, or complex polygons composed of multiple rings. It utilizes 16-bit 
+ *          fixed-point arithmetic for edge slopes and sub-pixel X-coordinate precision 
+ *          to ensure smooth transitions between scanlines.
+ * 
+ * @param map        Reference to the target MapCanvas where the polygon is rendered.
+ * @param px         Array of X-coordinates for the vertices.
+ * @param py         Array of Y-coordinates for the vertices.
+ * @param numPoints  Total count of vertices across all rings.
+ * @param color      16-bit (RGB565) color for the fill.
+ * @param xOffset    Horizontal translation applied to the final drawing coordinates.
+ * @param yOffset    Vertical translation applied to the final drawing coordinates.
+ * @param ringCount  The number of independent rings (use 0 or 1 for simple polygons).
+ * @param ringEnds   Array containing the end indices for each ring in the px/py arrays. 
+ */
+void Maps::fillPolygonGeneral(MapCanvas &map, const int *px, const int *py, const int numPoints, const uint16_t color, const int xOffset, const int yOffset, uint16_t ringCount, const uint16_t* ringEnds)
+{
+    if (numPoints < 3)
+        return;
+
+    uint16_t* buf = static_cast<uint16_t*>(map.getBuffer());
+    uint32_t stride = 0;
+    uint16_t rawColor = (color >> 8) | (color << 8);
+    if (buf)
+        stride = map.bufferLength() / (tileHeight * 2);
+    else
+        ESP_LOGE(TAG, "fillPoly FALLBACK buf=null");
+
+    int minY = INT_MAX;
+    int maxY = INT_MIN;
+    for (int i = 0; i < numPoints; i++)
+    {
+        if (py[i] < minY)
+            minY = py[i];
+        if (py[i] > maxY)
+            maxY = py[i];
+    }
+
+    if (maxY < 0 || minY >= (int)tileHeight)
+        return;
+
+    edgePool.clear();
+    int clampedMaxY = std::min(maxY, (int)tileHeight - 1);
+    int bucketCount = clampedMaxY - minY + 1;
+    if ((int)edgeBuckets.size() < bucketCount)
+        edgeBuckets.resize(bucketCount, -1);
+    else
+        std::fill(edgeBuckets.begin(), edgeBuckets.begin() + bucketCount, -1);
+    uint16_t count = (ringCount == 0) ? 1 : ringCount;
+    uint16_t defaultEnds[1] = { (uint16_t)numPoints };
+    const uint16_t* ends = (ringEnds == nullptr) ? defaultEnds : ringEnds;
+    int ringStart = 0;
+
+    for (uint16_t r = 0; r < count; r++)
+    {
+        int ringEnd = ends[r];
+        if (ringEnd > numPoints)
+            ringEnd = numPoints;
+        int ringNumPoints = ringEnd - ringStart;
+        if (ringNumPoints < 3)
+        {
+            ringStart = ringEnd;
+            continue;
+        }
+        for (int i = 0; i < ringNumPoints; i++)
+        {
+            int next = (i + 1) % ringNumPoints;
+            int x1 = px[ringStart + i];
+            int y1 = py[ringStart + i];
+            int x2 = px[ringStart + next];
+            int y2 = py[ringStart + next];
+            if (y1 == y2)
+                continue;
+            int startBucketY = (y1 < y2) ? y1 : y2;
+            if (startBucketY > clampedMaxY)
+                continue;
+            Edge e;
+            e.nextActive = -1;
+            if (y1 < y2)
+            {
+                e.yMax = y2;
+                e.xVal = x1 << 16;
+                e.slope = ((x2 - x1) << 16) / (y2 - y1);
+                e.nextInBucket = edgeBuckets[y1 - minY];
+                edgePool.push_back(e);
+                edgeBuckets[y1 - minY] = edgePool.size() - 1;
+            }
+            else
+            {
+                e.yMax = y1;
+                e.xVal = x2 << 16;
+                e.slope = ((x1 - x2) << 16) / (y1 - y2);
+                e.nextInBucket = edgeBuckets[y2 - minY];
+                edgePool.push_back(e);
+                edgeBuckets[y2 - minY] = edgePool.size() - 1;
+            }
+        }
+        ringStart = ringEnd;
+    }
+
+    int activeHead = -1;
+    auto insertActiveSorted = [&](int eIdx)
+    {
+        if (activeHead == -1 || edgePool[eIdx].xVal < edgePool[activeHead].xVal)
+        {
+            edgePool[eIdx].nextActive = activeHead;
+            activeHead = eIdx;
+        }
+        else
+        {
+            int s = activeHead;
+            while (edgePool[s].nextActive != -1 && edgePool[edgePool[s].nextActive].xVal < edgePool[eIdx].xVal)
+                s = edgePool[s].nextActive;
+            edgePool[eIdx].nextActive = edgePool[s].nextActive;
+            edgePool[s].nextActive = eIdx;
+        }
+    };
+    auto fixInversions = [&]()
+    {
+        int* pCurrIdx = &activeHead;
+        while (edgePool[*pCurrIdx].nextActive != -1)
+        {
+            int nxt = edgePool[*pCurrIdx].nextActive;
+            if (edgePool[nxt].xVal < edgePool[*pCurrIdx].xVal)
+            {
+                edgePool[*pCurrIdx].nextActive = edgePool[nxt].nextActive;
+                edgePool[nxt].nextActive = *pCurrIdx;
+                *pCurrIdx = nxt;
+            }
+            pCurrIdx = &(edgePool[*pCurrIdx].nextActive);
+        }
+    };
+    int startY = std::max(minY, -yOffset);
+    int endY = std::min(maxY, (int)tileHeight - 1 - yOffset);
+    bool inverted = false;
+
+    if (startY > minY)
+    {
+        for (int y = minY; y < startY; y++)
+        {
+            int eIdx = edgeBuckets[y - minY];
+            while (eIdx != -1)
+            {
+                int nextIdx = edgePool[eIdx].nextInBucket;
+                edgePool[eIdx].xVal += edgePool[eIdx].slope * (startY - y);
+                insertActiveSorted(eIdx);
+                eIdx = nextIdx;
+            }
+        }
+        int* pCurrIdx = &activeHead;
+        while (*pCurrIdx != -1)
+        {
+            if (edgePool[*pCurrIdx].yMax <= startY)
+                *pCurrIdx = edgePool[*pCurrIdx].nextActive;
+            else
+                pCurrIdx = &(edgePool[*pCurrIdx].nextActive);
+        }
+    }
+
+    for (int y = startY; y <= endY; y++)
+    {
+        int* pCurrIdx = &activeHead;
+        while (*pCurrIdx != -1)
+        {
+            if (edgePool[*pCurrIdx].yMax <= y)
+                *pCurrIdx = edgePool[*pCurrIdx].nextActive;
+            else
+                pCurrIdx = &(edgePool[*pCurrIdx].nextActive);
+        }
+        int eIdx = edgeBuckets[y - minY];
+        while (eIdx != -1)
+        {
+            int nextIdx = edgePool[eIdx].nextInBucket;
+            insertActiveSorted(eIdx);
+            eIdx = nextIdx;
+        }
+        if (activeHead == -1)
+        {
+            inverted = false;
+            continue;
+        }
+        if (inverted)
+        {
+            fixInversions();
+            inverted = false;
+        }
+
+        int yy = y + yOffset;
+        int left = activeHead;
+        while (left != -1 && edgePool[left].nextActive != -1)
+        {
+            int right = edgePool[left].nextActive;
+            int xStart = (edgePool[left].xVal >> 16) + xOffset;
+            int xEnd = (edgePool[right].xVal >> 16) + xOffset;
+            if (xStart < 0)
+                xStart = 0;
+            if (xEnd > (int)tileWidth)
+                xEnd = (int)tileWidth;
+            if (xEnd > xStart)
+            {
+                fillPx += (uint32_t)(xEnd - xStart);
+                if (buf && yy >= 0 && yy < (int)tileHeight)
+                {
+                    uint16_t* row = buf + (uint32_t)yy * stride + xStart;
+                    int len = xEnd - xStart;
+                    uint16_t* end = row + len;
+                    while (row < end)
+                        *row++ = rawColor;
+                }
+                else
+                    map.drawFastHLine(xStart, yy, xEnd - xStart, color);
+            }
+            left = edgePool[right].nextActive;
+        }
+        int a = activeHead;
+        edgePool[a].xVal += edgePool[a].slope;
+        int prevX = edgePool[a].xVal;
+        while (edgePool[a].nextActive != -1)
+        {
+            a = edgePool[a].nextActive;
+            edgePool[a].xVal += edgePool[a].slope;
+            if (edgePool[a].xVal < prevX)
+                inverted = true;
+            prevX = edgePool[a].xVal;
+        }
+    }
+}
+
+/**
+ * @brief Projects geographic coordinates (Latitude/Longitude) to local pixel coordinates.
+ *
+ * @details Performs a Web Mercator projection to convert WGS84 decimal degrees into pixel
+ *          offsets relative to the top-left tile of a viewport.
+ *
+ * @param lat Latitude in decimal degrees.
+ * @param lon Longitude in decimal degrees.
+ * @param px  Output horizontal pixel position relative to the viewport.
+ * @param py  Output vertical pixel position relative to the viewport.
+ */
+void Maps::latLonToPixel(float lat, float lon, int16_t& px, int16_t& py)
+{
+    const float n = static_cast<float>(1u << vectorZoom);
+    const float tx = (lon + 180.0f) / 360.0f * n;
+    const float merc_n = calcMercatorN(lat);
+    const float ty = (1.0f - merc_n / static_cast<float>(M_PI)) / 2.0f * n;
+    px = static_cast<int16_t>((tx - mapTlX) * 256.0f);
+    py = static_cast<int16_t>((ty - mapTlY) * 256.0f);
+}
+
+/**
+ * @brief Draws a thick line using parallel Bresenham lines offset perpendicular to the segment.
+ *
+ * @details Faster than drawWideLine (no floating-point per segment) at the cost of
+ *          no anti-aliasing and minor gap artefacts at sharp corners.
+ *          Offsets in Y for near-horizontal segments, in X for near-vertical ones.
+ *
+ * @param map   Target sprite.
+ * @param x0    Start X.
+ * @param y0    Start Y.
+ * @param x1    End X.
+ * @param y1    End Y.
+ * @param width Line width in pixels.
+ * @param color RGB565 color.
+ */
+void Maps::drawThickLine(MapCanvas& map, int16_t x0, int16_t y0,
+                          int16_t x1, int16_t y1, uint8_t width, uint16_t color)
+{
+    if (width <= 1)
+    {
+        map.drawLine(x0, y0, x1, y1, color);
+        return;
+    }
+    int16_t dx = x1 - x0;
+    int16_t dy = y1 - y0;
+    int8_t half = (int8_t)(width / 2);
+    if (abs(dx) >= abs(dy))
+    {
+        for (int8_t i = -half; i <= half; i++)
+            map.drawLine(x0, y0 + i, x1, y1 + i, color);
+    }
+    else
+    {
+        for (int8_t i = -half; i <= half; i++)
+            map.drawLine(x0 + i, y0, x1 + i, y1, color);
+    }
+}
+
+/**
+ * @brief Clips a segment to a rectangle with a parametric (Cohen-Sutherland) test.
+ *
+ * @param x0   Segment start X.
+ * @param y0   Segment start Y.
+ * @param x1   Segment end X.
+ * @param y1   Segment end Y.
+ * @param xMin Rectangle left.
+ * @param yMin Rectangle top.
+ * @param xMax Rectangle right.
+ * @param yMax Rectangle bottom.
+ * @param cx0  Clipped start X.
+ * @param cy0  Clipped start Y.
+ * @param cx1  Clipped end X.
+ * @param cy1  Clipped end Y.
+ * @return True when the segment meets the rectangle, false when it misses it.
+ */
+static bool clipSegmentRaw(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
+                           int xMin, int yMin, int xMax, int yMax,
+                           int& cx0, int& cy0, int& cx1, int& cy1)
+{
+    int dx = x1 - x0;
+    int dy = y1 - y0;
+    int u1 = 0;
+    int u2 = 1 << 16;
+    int p0 = -dx;
+    int p1 = dx;
+    int p2 = -dy;
+    int p3 = dy;
+    int q0 = x0 - xMin;
+    int q1 = xMax - x0;
+    int q2 = y0 - yMin;
+    int q3 = yMax - y0;
+
+    for (int i = 0; i < 4; i++)
+    {
+        int pi;
+        int qi;
+        switch (i)
+        {
+            case 0: pi = p0; qi = q0; break;
+            case 1: pi = p1; qi = q1; break;
+            case 2: pi = p2; qi = q2; break;
+            default: pi = p3; qi = q3; break;
+        }
+        if (pi == 0)
+        {
+            if (qi < 0)
+                return false;
+        }
+        else
+        {
+            int32_t r = ((int32_t)qi << 16) / pi;
+            if (pi < 0)
+            {
+                if (r > u2)
+                    return false;
+                if (r > u1)
+                    u1 = r;
+            }
+            else
+            {
+                if (r < u1)
+                    return false;
+                if (r < u2)
+                    u2 = r;
+            }
+        }
+    }
+
+    cx0 = x0 + (int)(((int32_t)dx * u1 + 32768) >> 16);
+    cy0 = y0 + (int)(((int32_t)dy * u1 + 32768) >> 16);
+    cx1 = x0 + (int)(((int32_t)dx * u2 + 32768) >> 16);
+    cy1 = y0 + (int)(((int32_t)dy * u2 + 32768) >> 16);
+    return true;
+}
+
+/**
+ * @brief Rasterizes a clipped line directly into the sprite framebuffer.
+ *
+ * @details Bresenham line clipped to the sprite bounds with a parametric
+ *          (Cohen-Sutherland) clip, writing RGB565 pixels straight into PSRAM the
+ *          same way the polygon scanline does, avoiding the per-segment LGFX
+ *          draw call overhead.
+ *
+ * @param buf      Framebuffer pointer (uint16_t elements).
+ * @param stride   Framebuffer stride in uint16_t elements.
+ * @param x0       Segment start X.
+ * @param y0       Segment start Y.
+ * @param x1       Segment end X.
+ * @param y1       Segment end Y.
+ * @param rawColor Color as stored in the framebuffer (byte-swapped RGB565).
+ * @param w        Sprite width.
+ * @param h        Sprite height.
+ */
+static void drawLineRaw(uint16_t* buf, uint32_t stride, int16_t x0, int16_t y0,
+                        int16_t x1, int16_t y1, uint16_t rawColor, int16_t w, int16_t h)
+{
+    // Fast path: line fully inside tile — skip clipping entirely
+    if (x0 >= 0 && x0 < w && x1 >= 0 && x1 < w &&
+        y0 >= 0 && y0 < h && y1 >= 0 && y1 < h)
+    {
+        int sx = (x0 < x1) ? 1 : -1;
+        int sy = (y0 < y1) ? 1 : -1;
+        int dx = abs(x1 - x0);
+        int dy = -abs(y1 - y0);
+        int err = dx + dy;
+        linePx += (uint32_t)(std::max(abs(x1 - x0), abs(y1 - y0)) + 1);
+        uint16_t* row = buf + (uint32_t)y0 * stride + x0;
+        int rowStep = sy * (int)stride;
+        while (true)
+        {
+            *row = rawColor;
+            if (x0 == x1 && y0 == y1)
+                break;
+            int e2 = 2 * err;
+            if (e2 >= dy)
+            {
+                err += dy;
+                x0 += sx;
+                row += sx;
+            }
+            if (e2 <= dx)
+            {
+                err += dx;
+                y0 += sy;
+                row += rowStep;
+            }
+        }
+        return;
+    }
+
+    int xs;
+    int ys;
+    int xe;
+    int ye;
+    if (!clipSegmentRaw(x0, y0, x1, y1, 0, 0, w - 1, h - 1, xs, ys, xe, ye))
+        return;
+
+    int sx = (xs < xe) ? 1 : -1;
+    int sy = (ys < ye) ? 1 : -1;
+    int dx = abs(xe - xs);
+    int dy = -abs(ye - ys);
+    int err = dx + dy;
+    linePx += (uint32_t)(std::max(abs(xe - xs), abs(ye - ys)) + 1);
+    while (true)
+    {
+        buf[(uint32_t)ys * stride + xs] = rawColor;
+        if (xs == xe && ys == ye)
+            break;
+        int e2 = 2 * err;
+        if (e2 >= dy)
+        {
+            err += dy;
+            xs += sx;
+        }
+        if (e2 <= dx)
+        {
+            err += dx;
+            ys += sy;
+        }
+    }
+}
+
+/**
+ * @brief Walks an already clipped segment displaced on one axis, writing the pixels inside the sprite.
+ *
+ * @param buf       Framebuffer pointer (uint16_t elements).
+ * @param stride    Framebuffer stride in uint16_t elements.
+ * @param ax        Clipped start X.
+ * @param ay        Clipped start Y.
+ * @param bx        Clipped end X.
+ * @param by        Clipped end Y.
+ * @param offset    Displacement in pixels along the chosen axis.
+ * @param offsetIsY True to displace Y, false to displace X.
+ * @param rawColor  Color as stored in the framebuffer (byte-swapped RGB565).
+ * @param w         Sprite width.
+ * @param h         Sprite height.
+ */
+static void drawOffsetWalkRaw(uint16_t* buf, uint32_t stride, int ax, int ay, int bx, int by,
+                              int offset, bool offsetIsY, uint16_t rawColor, int16_t w, int16_t h)
+{
+    int sx = (ax < bx) ? 1 : -1;
+    int sy = (ay < by) ? 1 : -1;
+    int dx = abs(bx - ax);
+    int dy = -abs(by - ay);
+    int err = dx + dy;
+    const uint32_t steps = (uint32_t)(std::max(abs(bx - ax), abs(by - ay)) + 1);
+    uint32_t dropped = 0;
+    while (true)
+    {
+        // only the displaced axis can leave the sprite, the other keeps the clipped segment's own range
+        const int px = offsetIsY ? ax : ax + offset;
+        const int py = offsetIsY ? ay + offset : ay;
+        const bool inside = offsetIsY ? ((uint32_t)py < (uint32_t)h) : ((uint32_t)px < (uint32_t)w);
+        if (inside)
+        {
+            buf[(uint32_t)py * stride + (uint32_t)px] = rawColor;
+        }
+        else
+        {
+            dropped++;
+        }
+        if (ax == bx && ay == by)
+            break;
+        int e2 = 2 * err;
+        if (e2 >= dy)
+        {
+            err += dy;
+            ax += sx;
+        }
+        if (e2 <= dx)
+        {
+            err += dx;
+            ay += sy;
+        }
+    }
+    linePx += steps - dropped;
+}
+
+/**
+ * @brief Draws a thick line directly into the framebuffer, clipping once per segment.
+ *
+ * @param buf      Framebuffer pointer (uint16_t elements).
+ * @param stride   Framebuffer stride in uint16_t elements.
+ * @param x0       Segment start X.
+ * @param y0       Segment start Y.
+ * @param x1       Segment end X.
+ * @param y1       Segment end Y.
+ * @param width    Line width in pixels.
+ * @param rawColor Color as stored in the framebuffer (byte-swapped RGB565).
+ * @param w        Sprite width.
+ * @param h        Sprite height.
+ */
+static void drawThickLineRaw(uint16_t* buf, uint32_t stride, int16_t x0, int16_t y0,
+                             int16_t x1, int16_t y1, uint8_t width, uint16_t rawColor,
+                             int16_t w, int16_t h)
+{
+    if (width <= 1)
+    {
+        drawLineRaw(buf, stride, x0, y0, x1, y1, rawColor, w, h);
+        return;
+    }
+    int16_t dx = x1 - x0;
+    int16_t dy = y1 - y0;
+    int8_t half = (int8_t)(width / 2);
+
+    // Axis-aligned fast path: the parallel passes cover an exact rectangle,
+    // so fill it with one contiguous write per row instead of N Bresenhams.
+    if (dx == 0 || dy == 0)
+    {
+        int16_t xa;
+        int16_t xb;
+        int16_t ya;
+        int16_t yb;
+        if (dx == 0)
+        {
+            xa = x0 - half;
+            xb = x0 + half;
+            ya = (y0 < y1) ? y0 : y1;
+            yb = (y0 < y1) ? y1 : y0;
+        }
+        else
+        {
+            ya = y0 - half;
+            yb = y0 + half;
+            xa = (x0 < x1) ? x0 : x1;
+            xb = (x0 < x1) ? x1 : x0;
+        }
+        int16_t cx0 = (xa > 0) ? xa : 0;
+        int16_t cx1 = (xb < w - 1) ? xb : (w - 1);
+        int16_t cy0 = (ya > 0) ? ya : 0;
+        int16_t cy1 = (yb < h - 1) ? yb : (h - 1);
+        if (cx0 > cx1 || cy0 > cy1)
+            return;
+        linePx += (uint32_t)(cx1 - cx0 + 1) * (uint32_t)(cy1 - cy0 + 1);
+        for (int16_t yy = cy0; yy <= cy1; yy++)
+        {
+            uint16_t* p = buf + (uint32_t)yy * stride + cx0;
+            for (int16_t xx = cx0; xx <= cx1; xx++)
+                *p++ = rawColor;
+        }
+        return;
+    }
+
+    // the stroke is the union of the parallels, so the centre is clipped against the box grown by half on the displaced axis
+    const bool offsetIsY = abs(dx) >= abs(dy);
+    const int xMin = 0;
+    const int yMin = offsetIsY ? -half : 0;
+    const int xMax = offsetIsY ? (w - 1) : (w - 1 + half);
+    const int yMax = offsetIsY ? (h - 1 + half) : (h - 1);
+    int ax = x0;
+    int ay = y0;
+    int bx = x1;
+    int by = y1;
+    const bool centreInside = x0 >= xMin && x0 <= xMax && x1 >= xMin && x1 <= xMax &&
+                              y0 >= yMin && y0 <= yMax && y1 >= yMin && y1 <= yMax;
+    if (!centreInside)
+    {
+        if (!clipSegmentRaw(x0, y0, x1, y1, xMin, yMin, xMax, yMax, ax, ay, bx, by))
+            return;
+    }
+    for (int8_t i = -half; i <= half; i++)
+        drawOffsetWalkRaw(buf, stride, ax, ay, bx, by, i, offsetIsY, rawColor, w, h);
+}
+
+/**
+ * @brief Renders a vector line (roads, paths, etc.) onto a sprite.
+ *
+ * @details This function decodes compressed vector data and draws it as a series of
+ *          connected segments. It supports "casing" (drawing a slightly wider, darker
+ *          background line to create an outline effect) and applies dynamic Level of
+ *          Detail (LOD) filtering based on the current zoom level to optimize performance.
+ *
+ * @param ref Reference to the feature data, including coordinates and style.
+ * @param map The target MapCanvas for rendering.
+ * @param isCasing  If true, renders the line outline (wider and darkened).
+ *                  If false, renders the main line body.
+ */
+void Maps::renderVectorLine(const FeatureRef& ref, MapCanvas& map, bool isCasing)
+{
+    if (ref.coordCount < 2)
+        return;
+
+    if (isCasing)
+    {
+        if (ref.priority < 13)
+            return;
+    }
+    
+    if (ref.coordCount * 2 > decodedCoords.capacity())
+    {
+        return;
+    }
+    int16_t* coords = decodedCoords.data();
+    uint8_t* p = ref.ptr;
+    int32_t curX = 0;
+    int32_t curY = 0;
+    int16_t tOffX = ref.tileOffsetX;
+    int16_t tOffY = ref.tileOffsetY;
+    
+    const uint8_t* coordEnd = ref.ptr + ref.payloadSize;
+    bool coordsOk = true;
+    for (uint16_t i = 0; i < ref.coordCount; i++)
+    {
+        int32_t dX;
+        int32_t dY;
+        if (!VectMapReader::readVarInt(p, coordEnd, dX) || !VectMapReader::readVarInt(p, coordEnd, dY))
+        {
+            coordsOk = false;
+            break;
+        }
+        curX += VectMapReader::decodeZigZag(dX);
+        curY += VectMapReader::decodeZigZag(dY);
+        coords[i * 2] = tOffX + (curX >> 4);
+        coords[i * 2 + 1] = tOffY + (curY >> 4);
+    }
+
+    if (!coordsOk)
+        return;
+
+    uint16_t color;
+    if (isCasing)
+        color = darkenRGB565(ref.color, 0.3f);
+    else
+        color = ref.color;
+
+    float widthF = (ref.width == 0 ? 2 : ref.width) / 2.0f;
+    if (isCasing)
+        widthF += 1.0f;
+
+    int16_t lastPx = -32768;
+    int16_t lastPy = -32768;
+    int16_t w = (int16_t)tileWidth;
+    int16_t h = (int16_t)tileHeight;
+    const int16_t lodThreshold = getLODThreshold(vectorZoom);
+
+    uint16_t* buf = static_cast<uint16_t*>(map.getBuffer());
+    uint32_t stride = buf ? (map.bufferLength() / (tileHeight * 2)) : 0;
+    uint16_t rawColor = (color >> 8) | (color << 8);
+
+    for (uint16_t i = 0; i < ref.coordCount; i++)
+    {
+        int16_t px = coords[i * 2];
+        int16_t py = coords[i * 2 + 1];
+
+        if (i > 0)
+        {
+            if (abs(px - lastPx) < lodThreshold && abs(py - lastPy) < lodThreshold)
+            {
+                if (i < ref.coordCount - 1)
+                    continue;
+            }
+
+            if (!((px < 0 && lastPx < 0) || (px >= w && lastPx >= w) || (py < 0 && lastPy < 0) || (py >= h && lastPy >= h)))
+            {
+                uint8_t iWidth = (widthF <= 1.1f) ? 1 : (uint8_t)(widthF + 0.5f);
+                if (buf)
+                    drawThickLineRaw(buf, stride, lastPx, lastPy, px, py, iWidth, rawColor, w, h);
+                else
+                    drawThickLine(map, lastPx, lastPy, px, py, iWidth, color);
+            }
+        }
+        lastPx = px;
+        lastPy = py;
+    }
+}
+
+/**
+ * @brief Renders a vector polygon (parks, water, buildings) onto a sprite.
+ * 
+ * @details This function processes encoded vector data to reconstruct polygon geometry, 
+ *          including support for multiple rings (holes or multi-part polygons). It includes 
+ *          coordinate simplification for performance and optional outline (casing) rendering 
+ *          at high zoom levels.
+ *
+ * @param ref  Reference to the feature data, including vertex pointers, 
+ *             colors, and styling metadata.
+ * @param map  The target MapCanvas where the polygon and its outline will be drawn.
+ */
+void Maps::renderVectorPolygon(const FeatureRef& ref, MapCanvas& map)
+{
+    if (ref.coordCount < 3 || ref.coordCount > MAX_POLYGON_POINTS)
+        return;
+
+    if (ref.coordCount * 2 > decodedCoords.capacity())
+    {
+        return;
+    }
+    const int64_t polyDecMarkUs = esp_timer_get_time();
+    int16_t* coords = decodedCoords.data();
+    uint8_t* p = ref.ptr;
+    int32_t curX = 0;
+    int32_t curY = 0;
+    
+    const uint8_t* coordEnd = ref.ptr + ref.payloadSize;
+    bool coordsOk = true;
+    for (uint16_t i = 0; i < ref.coordCount; i++)
+    {
+        int32_t dX;
+        int32_t dY;
+        if (!VectMapReader::readVarInt(p, coordEnd, dX) || !VectMapReader::readVarInt(p, coordEnd, dY))
+        {
+            coordsOk = false;
+            break;
+        }
+        curX += VectMapReader::decodeZigZag(dX);
+        curY += VectMapReader::decodeZigZag(dY);
+        coords[i * 2] = ref.tileOffsetX + (curX >> 4);
+        coords[i * 2 + 1] = ref.tileOffsetY + (curY >> 4);
+    }
+
+    if (!coordsOk)
+        return;
+
+    uint8_t* p_rings = p;
+    uint16_t ringCount = 0;
+    const uint16_t* ringEndsPtr = nullptr;
+    size_t ringOffset = (size_t)(p_rings - ref.ptr);
+    if (ringOffset + 2 <= ref.payloadSize)
+    {
+        size_t ringBytesAvail = ref.payloadSize - ringOffset;
+        ringCount = p_rings[0] | (p_rings[1] << 8);
+        if (ringCount > 0 && ringCount <= ringEndsCache.capacity() &&
+            (size_t)(2 + ringCount * 2) <= ringBytesAvail)
+        {
+            uint8_t* p_curr_ring = p_rings + 2;
+            uint16_t* dst = ringEndsCache.data();
+            uint16_t prevEnd = 0;
+            bool valid = true;
+            for (int r = 0; r < (int)ringCount; r++)
+            {
+                uint16_t ringEnd = p_curr_ring[0] | (p_curr_ring[1] << 8);
+                if (ringEnd <= prevEnd || ringEnd > ref.coordCount)
+                {
+                    valid = false;
+                    break;
+                }
+                dst[r] = ringEnd;
+                prevEnd = ringEnd;
+                p_curr_ring += 2;
+            }
+            if (valid)
+                ringEndsPtr = dst;
+            else
+                ringCount = 0;
+        }
+        else
+            ringCount = 0;
+    }
+
+    if (ref.coordCount > projBuf32X.capacity())
+    {
+        return;
+    }
+    int minPx = INT_MAX;
+    int maxPx = INT_MIN;
+    int minPy = INT_MAX;
+    int maxPy = INT_MIN;
+    int16_t lastX = -32768;
+    int16_t lastY = -32768;
+    uint16_t actualPoints = 0;
+    const int16_t lodThreshold = getLODThreshold(vectorZoom);
+
+    for (size_t i = 0; i < ref.coordCount; i++)
+    {
+        int16_t curX = coords[i * 2];
+        int16_t curY = coords[i * 2 + 1];
+        if (ringCount == 0 && i > 0 && abs(curX - lastX) < lodThreshold && abs(curY - lastY) < lodThreshold && i < ref.coordCount - 1)
+            continue;
+        projBuf32X[actualPoints] = curX;
+        projBuf32Y[actualPoints] = curY;
+        if (curX < minPx)
+            minPx = curX;
+        if (curX > maxPx)
+            maxPx = curX;
+        if (curY < minPy)
+            minPy = curY;
+        if (curY > maxPy)
+            maxPy = curY;
+        lastX = curX;
+        lastY = curY;
+        actualPoints++;
+    }
+    polyDecUs += (uint32_t)(esp_timer_get_time() - polyDecMarkUs);
+    if (maxPx < 0 || minPx >= (int)tileWidth || maxPy < 0 || minPy >= (int)tileHeight)
+        return;
+
+    int* px = projBuf32X.data();
+    int* py = projBuf32Y.data();
+    // Whole-tile priority-0 rects are already painted by the PPA (P4); the casing
+    // outline below still runs on the CPU.
+    if (!ref.ppaFilled)
+    {
+        const int64_t fillMarkUs = esp_timer_get_time();
+        fillPolygonGeneral(map, px, py, actualPoints, ref.color, 0, 0, ringCount, ringEndsPtr);
+        fillUs += (uint32_t)(esp_timer_get_time() - fillMarkUs);
+    }
+    if (ref.casing && vectorZoom >= 16)
+    {
+        uint16_t outlineColor = darkenRGB565(ref.color, 0.18f);
+        uint16_t rawOutline = (outlineColor >> 8) | (outlineColor << 8);
+        uint16_t* buf = static_cast<uint16_t*>(map.getBuffer());
+        uint32_t stride = buf ? (map.bufferLength() / (tileHeight * 2)) : 0;
+        const int16_t w = (int16_t)tileWidth;
+        const int16_t h = (int16_t)tileHeight;
+        int ringStart = 0;
+        uint16_t numRings;
+        if (ringCount > 0)
+            numRings = ringCount;
+        else
+            numRings = 1;
+
+        for (uint16_t r = 0; r < numRings; r++)
+        {
+            uint16_t ringEnd;
+            if (ringEndsPtr && r < ringCount)
+                ringEnd = ringEndsPtr[r];
+            else
+                ringEnd = actualPoints;
+
+            if (ringEnd > actualPoints)
+                ringEnd = actualPoints;
+
+            for (uint16_t j = ringStart; j < ringEnd; j++)
+            {
+                uint16_t next;
+                if (j + 1 < ringEnd)
+                    next = j + 1;
+                else
+                    next = ringStart;
+
+                if (buf)
+                    drawLineRaw(buf, stride, px[j], py[j], px[next], py[next], rawOutline, w, h);
+                else
+                    map.drawLine(px[j], py[j], px[next], py[next], outlineColor);
+            }
+            ringStart = ringEnd;
+        }
+    }
+}
+
+/**
+ * @brief Renders a vector point (POI) as a filled circle.
+ * 
+ * @details Decodes the point's coordinates using ZigZag/VarInt, applies the tile offset, 
+ *          and draws a circle at the resulting position if it falls within the tile bounds.
+ * 
+ * @param ref Reference to the point feature data and styling.
+ * @param map The target sprite for rendering.
+ */
+void Maps::renderVectorPoint(const FeatureRef& ref, MapCanvas& map)
+{
+    if (ref.coordCount == 0)
+        return;
+    uint8_t* p = ref.ptr;
+    const uint8_t* coordEnd = ref.ptr + ref.payloadSize;
+    int32_t dX;
+    int32_t dY;
+    if (!VectMapReader::readVarInt(p, coordEnd, dX) || !VectMapReader::readVarInt(p, coordEnd, dY))
+        return;
+    int32_t x = VectMapReader::decodeZigZag(dX);
+    int32_t y = VectMapReader::decodeZigZag(dY);
+    int16_t px = ref.tileOffsetX + (x >> 4);
+    int16_t py = ref.tileOffsetY + (y >> 4);
+
+    if (px < 0 || px >= (int)tileWidth || py < 0 || py >= (int)tileHeight)
+        return;
+
+    uint16_t* buf = static_cast<uint16_t*>(map.getBuffer());
+    if (!buf)
+    {
+        map.fillCircle(px, py, 3, ref.color);
+        return;
+    }
+    uint32_t stride = map.bufferLength() / (tileHeight * 2);
+    uint16_t rawColor = (ref.color >> 8) | (ref.color << 8);
+    // Filled circle (radius 3) written directly to PSRAM.
+    for (int dy = -3; dy <= 3; dy++)
+    {
+        int rowY = py + dy;
+        if (rowY < 0 || rowY >= (int)tileHeight)
+            continue;
+        int halfW = (int)sqrtf((float)(9 - dy * dy));
+        int x0 = px - halfW;
+        int x1 = px + halfW;
+        if (x0 < 0)
+            x0 = 0;
+        if (x1 >= (int)tileWidth)
+            x1 = (int)tileWidth - 1;
+        uint16_t* row = buf + (uint32_t)rowY * stride + x0;
+        for (int x = x0; x <= x1; x++)
+            *row++ = rawColor;
+    }
+}
+
+/**
+ * @brief Renders vector-map text labels with collision detection.
+ * 
+ * @details Decodes label coordinates and text content from the feature payload, then
+ *          checks for overlaps against previously placed labels using a padding-aware 
+ *          AABB (Axis-Aligned Bounding Box) test. If no collision is found, the text 
+ *          is drawn and its bounds are added to the placedLabels list.
+ * 
+ * @param ref Reference to the text feature data (coords, length, string).
+ * @param map The target sprite for rendering.
+ * @param placedLabels  Vector tracking occupied screen areas to prevent overlapping text.
+ */
+void Maps::renderVectorText(const FeatureRef& ref, MapCanvas& map, std::vector<LabelRect, PsramAllocator<LabelRect>>& placedLabels)
+{
+    uint8_t* p = ref.ptr;
+    int16_t tx;
+    int16_t ty;
+    memcpy(&tx, p, 2);
+    memcpy(&ty, p + 2, 2);
+    int16_t px = ref.tileOffsetX + (tx >> 4);
+    int16_t py = ref.tileOffsetY + (ty >> 4);
+    uint8_t textLen = p[4];
+    if (textLen == 0 || textLen >= 128)
+        return;
+    char textBuf[128];
+    memcpy(textBuf, p + 5, textLen);
+    textBuf[textLen] = '\0';
+
+    // Fast-reject for labels clearly outside the viewport
+    if (px < -100 || px > (int)tileWidth + 100 || py < -50 || py > (int)tileHeight + 50)
+        return;
+
+    // Scales adjusted for sharpness: base size 1.0 prevents VLW distortion
+    float scale = (ref.width == 0) ? 1.0f : (ref.width == 1) ? 1.2f : 1.5f;
+    map.setTextSize(scale);
+
+    // Fast heuristic pre-check (Assume average char width ~8-10px scaled)
+    int estimatedWidth = textLen * (8 * scale);
+    int th = map.fontHeight();
+    int elx = px - estimatedWidth / 2;
+    int ely = py - th;
+    const int PAD = 4;
+
+    // Fast heuristic check: estimatedWidth >= real width, so a collision here is definitive.
+    for (const auto& r : placedLabels)
+    {
+        if (elx - PAD < r.x + r.w && elx + estimatedWidth + PAD > r.x &&
+            ely - PAD < r.y + r.h && ely + th + PAD > r.y)
+            return;
+    }
+
+    int tw = map.textWidth(textBuf);
+    int lx = px - tw / 2;
+    int ly = py - th;
+
+    if (lx + tw < 0 || lx >= (int)tileWidth || ly + th < 0 || ly >= (int)tileHeight)
+        return;
+
+    // Precise check with real width, skipping rows clearly out of range.
+    for (const auto& r : placedLabels)
+    {
+        if (abs(ly - r.y) > th + PAD * 2)
+            continue;
+        if (lx - PAD < r.x + r.w && lx + tw + PAD > r.x && ly - PAD < r.y + r.h && ly + th + PAD > r.y)
+            return;
+    }
+
+    map.setTextColor(ref.color);
+    map.setTextDatum(lgfx::top_center);
+    map.drawString(textBuf, px, ly);
+    map.setTextDatum(lgfx::top_left);
+
+    if (placedLabels.size() < placedLabels.capacity())
+    {
+        placedLabels.push_back({(int16_t)lx, (int16_t)ly, (int16_t)tw, (int16_t)th});
+    }
+}
+
+/**
+ * @brief Enqueues all tiles of the viewport grid into pendingTiles.
+ *
+ * @details For 3x3 grids uses a spiral order (corners first, centre last) so the
+ *          LIFO consumer (mapRenderTask) renders the centre tile first.
+ *          For 4x4 grids uses row-major order.
+ *
+ * @param centerTileIdxX Global X index of the centre tile.
+ * @param centerTileIdxY Global Y index of the centre tile.
+ * @param type           Tile type to enqueue (TILE_NAV or TILE_PNG).
+ */
+void Maps::enqueueTileGrid(uint32_t centerTileIdxX, uint32_t centerTileIdxY, TileType type)
+{
+    const int8_t gridOffset = tilesGrid / 2;
+    if (tilesGrid == 3)
+    {
+        for (int i = 0; i < 9; i++)
+        {
+            int dx = NAV_SPIRAL_ORDER[i][0];
+            int dy = NAV_SPIRAL_ORDER[i][1];
+            pendingTiles.push_back({(uint32_t)(centerTileIdxX - gridOffset + dx),
+                                    (uint32_t)(centerTileIdxY - gridOffset + dy),
+                                    (int16_t)(dx * 256), (int16_t)(dy * 256), type});
+        }
+    }
+    else
+    {
+        for (int dy = 0; dy < tilesGrid; dy++)
+            for (int dx = 0; dx < tilesGrid; dx++)
+                pendingTiles.push_back({(uint32_t)(centerTileIdxX - gridOffset + dx),
+                                        (uint32_t)(centerTileIdxY - gridOffset + dy),
+                                        (int16_t)(dx * 256), (int16_t)(dy * 256), type});
+    }
+    pendingTilesNotEmpty = true;
+}
+
+/**
+ * @brief Initializes and queues the vector viewport for rendering.
+ *
+ * @details Updates the viewport anchor and queues the complete vector tile grid. The map argument
+ *          remains in the signature for API compatibility and is not used directly here.
+ *
+ * @param centerLat Latitude of the viewport center.
+ * @param centerLon Longitude of the viewport center.
+ * @param zoom Target zoom level.
+ * @param map Map sprite kept for API compatibility.
+ * @return true after the viewport state has been prepared.
+ */
+bool Maps::renderVectorViewport(float centerLat, float centerLon, uint8_t zoom, MapCanvas& map)
+{
+    const uint32_t centerTileIdxX = lon2tilex(centerLon, zoom);
+    const uint32_t centerTileIdxY = lat2tiley(centerLat, zoom);
+    const int8_t gridOffset = tilesGrid / 2;
+    if (xSemaphoreTakeRecursive(mapMutex, pdMS_TO_TICKS(200)) != pdTRUE)
+        return false;
+
+    mapTlX = (float)(centerTileIdxX - gridOffset);
+    mapTlY = (float)(centerTileIdxY - gridOffset);
+    vectorPending = false;
+    vectorSteps.clear();
+    vectorZoom = zoom;
+    redrawMap = true;
+    pendingTiles.clear();
+    pendingTilesNotEmpty = false;
+    enqueueTileGrid(centerTileIdxX, centerTileIdxY, TILE_NAV);
+    xSemaphoreGiveRecursive(mapMutex);
+    return true;
+}
+
+/**
+ * @brief Looks up a vector tile in the LRU cache, loading it from storage on miss.
+ *
+ * @details On a cache hit, updates lastAccess and pins the entry. On a miss, opens
+ *          the zoom-level pack, reads the tile into PSRAM, reuses a released buffer
+ *          from bufferFreeList when one fits, evicts the LRU unpinned entry if the
+ *          cache is full, and inserts the new entry.
+ *
+ * @param tileX      Global X tile index.
+ * @param tileY      Global Y tile index.
+ * @param zoom       Current zoom level.
+ * @param outDataSize Output: byte size of the returned buffer.
+ * @return Pointer to tile data in PSRAM, or nullptr on failure.
+ */
+uint8_t* Maps::vectorCacheLookupOrLoad(uint32_t tileX, uint32_t tileY, uint8_t zoom, size_t& outDataSize)
+{
+    uint32_t tileHash = (uint32_t(zoom) << 28) | (uint32_t(tileX & 0x3FFF) << 14) | uint32_t(tileY & 0x3FFF);
+    for (int i = 0; i < (int)vectorCache.size(); i++)
+    {
+        if (vectorCache[i].tileHash == tileHash)
+        {
+            vectorCache[i].lastAccess = ++cacheCounter;
+            vectorCache[i].isPinned = true;
+            outDataSize = vectorCache[i].size;
+            return vectorCache[i].data;
+        }
+    }
+
+    if (!VectMapReader::openPack(zoom))
+        return nullptr;
+
+    if (pendingTiles.size() + 1 >= (size_t)tilesGrid && NAV_DATA_CACHE_SIZE >= tilesGrid * tilesGrid)
+    {
+        if (tryLoadRowByRuns(tileX, tileY, zoom))
+        {
+            for (int i = 0; i < (int)vectorCache.size(); i++)
+            {
+                if (vectorCache[i].tileHash == tileHash)
+                {
+                    vectorCache[i].lastAccess = ++cacheCounter;
+                    vectorCache[i].isPinned = true;
+                    outDataSize = vectorCache[i].size;
+                    return vectorCache[i].data;
+                }
+            }
+        }
+    }
+
+    uint32_t offset;
+    uint32_t size;
+
+    if (!VectMapReader::findTileInPack(tileX, tileY, offset, size))
+        return nullptr;
+
+    uint8_t* data = acquireCacheBuffer(size);
+    if (!data)
+    {
+        for (int i = (int)vectorCache.size() - 1; i >= 0; i--)
+        {
+            if (!vectorCache[i].isPinned)
+            {
+                bufferFreeList.push_back({vectorCache[i].data, vectorCache[i].size});
+                vectorCache.erase(vectorCache.begin() + i);
+            }
+        }
+        data = acquireCacheBuffer(size);
+    }
+    if (!data)
+    {
+        data = static_cast<uint8_t*>(heap_caps_aligned_alloc(512, size, MALLOC_CAP_SPIRAM));
+        if (!data)
+            return nullptr;
+    }
+
+    if (storage.seekAndReadDirect(VectMapReader::packFile, offset, data, size) != size)
+    {
+        bufferFreeList.push_back({data, size});
+        return nullptr;
+    }
+
+    if (vectorCache.size() >= NAV_DATA_CACHE_SIZE)
+    {
+        int lru = -1;
+        for (int i = 0; i < (int)vectorCache.size(); i++)
+        {
+            if (!vectorCache[i].isPinned && (lru == -1 || vectorCache[i].lastAccess < vectorCache[lru].lastAccess))
+                lru = i;
+        }
+        if (lru != -1)
+        {
+            bufferFreeList.push_back({vectorCache[lru].data, vectorCache[lru].size});
+            vectorCache.erase(vectorCache.begin() + lru);
+        }
+    }
+
+    vectorCache.push_back({data, size, tileHash, ++cacheCounter, true, 0});
+    outDataSize = size;
+    return data;
+}
+
+/**
+ * @brief Loads every missing tile of one viewport row with one read per run.
+ *
+ * Resolves the screen row that contains the requested tile, merges tiles that
+ * are contiguous on disk into runs, reads each run in a single call and stores
+ * each tile into the vector cache. Falls back to nothing on any guard failure:
+ * the caller then follows the plain per-tile path.
+ *
+ * @param tileX Global X tile index of the row anchor.
+ * @param tileY Global Y tile index of the row anchor.
+ * @param zoom  Current zoom level.
+ * @return True when the row was loaded from storage.
+ */
+bool Maps::tryLoadRowByRuns(uint32_t tileX, uint32_t tileY, uint8_t zoom)
+{
+    const int32_t tlX = (int32_t)mapTlX;
+    const int32_t tlY = (int32_t)mapTlY;
+    if (tlX < 0 || tlY < 0)
+    {
+        return false;
+    }
+    if ((int32_t)tileX < tlX || (int32_t)tileX >= tlX + (int32_t)tilesGrid)
+    {
+        return false;
+    }
+    if ((int32_t)tileY < tlY || (int32_t)tileY >= tlY + (int32_t)tilesGrid)
+    {
+        return false;
+    }
+
+    const uint32_t rowY = (uint32_t)tileY;
+    const uint32_t zoomShift = (uint32_t)zoom << 28;
+
+    struct CellSlot
+    {
+        uint32_t x;
+        uint32_t offset;
+        uint32_t size;
+    };
+    CellSlot cells[16];
+    int cnt = 0;
+    for (int c = 0; c < (int)tilesGrid; c++)
+    {
+        const uint32_t x = (uint32_t)(tlX + c);
+        const uint32_t cellHash = zoomShift | ((x & 0x3FFFu) << 14) | (rowY & 0x3FFFu);
+        bool cached = false;
+        for (int i = 0; i < (int)vectorCache.size(); i++)
+        {
+            if (vectorCache[i].tileHash == cellHash)
+            {
+                cached = true;
+                break;
+            }
+        }
+        if (cached)
+            continue;
+        uint32_t off;
+        uint32_t sz;
+        if (!VectMapReader::findTileInPack(x, rowY, off, sz))
+            continue;
+        if (sz == 0)
+            continue;
+        if (cnt < 16)
+        {
+            cells[cnt].x = x;
+            cells[cnt].offset = off;
+            cells[cnt].size = sz;
+            cnt++;
+        }
+    }
+
+    if (cnt == 0)
+    {
+        return false;
+    }
+
+    std::sort(cells, cells + cnt, [](const CellSlot& a, const CellSlot& b)
+    {
+        return a.offset < b.offset;
+    });
+
+    static uint8_t* runBuf = nullptr;
+    static uint32_t runBufSize = 0;
+    int idx = 0;
+    while (idx < cnt)
+    {
+        uint32_t runStart = cells[idx].offset;
+        uint32_t runEnd = runStart + cells[idx].size;
+        uint32_t totBytes = cells[idx].size;
+        int last = idx;
+        while (last + 1 < cnt && cells[last + 1].offset <= runEnd)
+        {
+            last++;
+            const uint32_t cellEnd = cells[last].offset + cells[last].size;
+            if (cellEnd > runEnd)
+                runEnd = cellEnd;
+            totBytes += cells[last].size;
+        }
+        const uint32_t runLen = runEnd - runStart;
+        if (runLen > totBytes * 2 + 65536)
+        {
+            return false;
+        }
+
+        if (runLen > runBufSize)
+        {
+            heap_caps_free(runBuf);
+            runBuf = static_cast<uint8_t*>(heap_caps_malloc(runLen, MALLOC_CAP_SPIRAM));
+            if (!runBuf)
+            {
+                runBufSize = 0;
+                return false;
+            }
+            runBufSize = runLen;
+        }
+
+        if (storage.seekAndReadDirect(VectMapReader::packFile, runStart, runBuf, runLen) != runLen)
+            return false;
+
+        for (int j = idx; j <= last; j++)
+        {
+            const size_t tileSize = cells[j].size;
+            uint8_t* tileBuf = acquireCacheBuffer(tileSize);
+            if (!tileBuf)
+            {
+                for (int i = (int)vectorCache.size() - 1; i >= 0; i--)
+                {
+                    if (!vectorCache[i].isPinned)
+                    {
+                        bufferFreeList.push_back({vectorCache[i].data, vectorCache[i].size});
+                        vectorCache.erase(vectorCache.begin() + i);
+                    }
+                }
+                tileBuf = acquireCacheBuffer(tileSize);
+            }
+            if (!tileBuf)
+            {
+                tileBuf = static_cast<uint8_t*>(heap_caps_aligned_alloc(512, tileSize, MALLOC_CAP_SPIRAM));
+                if (!tileBuf)
+                    continue;
+            }
+
+            memcpy(tileBuf, runBuf + (cells[j].offset - runStart), tileSize);
+
+            const uint32_t cellHash = zoomShift | ((cells[j].x & 0x3FFFu) << 14) | (rowY & 0x3FFFu);
+            if (vectorCache.size() >= NAV_DATA_CACHE_SIZE)
+            {
+                int lru = -1;
+                for (int i = 0; i < (int)vectorCache.size(); i++)
+                {
+                    if (!vectorCache[i].isPinned && (lru == -1 || vectorCache[i].lastAccess < vectorCache[lru].lastAccess))
+                        lru = i;
+                }
+                if (lru != -1)
+                {
+                    bufferFreeList.push_back({vectorCache[lru].data, vectorCache[lru].size});
+                    vectorCache.erase(vectorCache.begin() + lru);
+                }
+            }
+            vectorCache.push_back({tileBuf, tileSize, cellHash, ++cacheCounter, true, 0});
+        }
+
+        idx = last + 1;
+    }
+
+    return true;
+}
+
+uint8_t* Maps::acquireCacheBuffer(size_t neededSize)
+{
+    for (int i = 0; i < (int)bufferFreeList.size(); i++)
+    {
+        if (bufferFreeList[i].capacity >= neededSize)
+        {
+            uint8_t* data = bufferFreeList[i].data;
+            bufferFreeList.erase(bufferFreeList.begin() + i);
+            return data;
+        }
+    }
+    return nullptr;
+}
+
+/**
+ * @brief Decodes all vector features from a tile buffer into featurePool and layers.
+ *
+ * @details Iterates over each feature header, applies zoom LOD and frustum culling,
+ *          then appends accepted features to featurePool and their index to the
+ *          corresponding priority layer.
+ *
+ * @param data     Pointer to the raw tile data in PSRAM.
+ * @param dataSize Byte size of the tile data.
+ * @param screenX  Horizontal pixel offset of this tile in the sprite.
+ * @param screenY  Vertical pixel offset of this tile in the sprite.
+ * @param zoom     Current zoom level.
+ */
+void Maps::decodeVectorFeatures(const uint8_t* data, size_t dataSize, int16_t screenX, int16_t screenY, uint8_t zoom)
+{
+    uint16_t feature_count;
+    memcpy(&feature_count, data + NAV_TILE_HDR_FEAT_COUNT_OFF, 2);
+    const uint8_t* p = data + NAV_TILE_HDR_SIZE;
+    const uint8_t* end = data + dataSize;
+    for (uint16_t i = 0; i < feature_count; i++)
+    {
+        if (p + NAV_FEAT_HDR_FIXED_SIZE > end)
+            break;
+        uint8_t geomType = p[NAV_FEAT_GEOM_OFF];
+        uint8_t colorIdx = p[NAV_FEAT_COLOR_IDX_OFF];
+        uint8_t zp = p[NAV_FEAT_ZP_OFF];
+        uint8_t wp = p[NAV_FEAT_WP_OFF];
+        uint8_t bx1 = p[NAV_FEAT_BX1_OFF];
+        uint8_t by1 = p[NAV_FEAT_BY1_OFF];
+        uint8_t bx2 = p[NAV_FEAT_BX2_OFF];
+        uint8_t by2 = p[NAV_FEAT_BY2_OFF];
+
+        const uint8_t* hp = p + NAV_FEAT_HDR_FIXED_SIZE;
+        uint32_t ccVar = 0;
+        uint32_t psVar = 0;
+        if (!VectMapReader::readVarIntU(hp, end, ccVar) || !VectMapReader::readVarIntU(hp, end, psVar))
+            break;
+        uint16_t cc = (uint16_t)ccVar;
+        uint16_t ps = (uint16_t)psVar;
+        const uint8_t* payload = hp;
+        if (payload + ps > end)
+            break;
+        uint16_t colorRgb565 = VectMapReader::paletteColor(colorIdx);
+
+        if ((zp >> 4) <= zoom)
+        {
+            if (screenX + bx2 < 0 || screenX + bx1 > (int)tileWidth || screenY + by2 < 0 || screenY + by1 > (int)tileHeight)
+            {
+                p = payload + ps;
+                continue;
+            }
+            int16_t dimX = bx2 - bx1;
+            int16_t dimY = by2 - by1;
+            uint8_t minDim = (zoom >= 9 && zoom <= 11) ? 3 : 1;
+            if ((geomType == (uint8_t)NavGeomType::Polygon || geomType == (uint8_t)NavGeomType::LineString) && dimX < minDim && dimY < minDim)
+            {
+                p = payload + ps;
+                continue;
+            }
+
+            bool hasCasingHdr = (wp & 0x80) != 0;
+            if (geomType == (uint8_t)NavGeomType::Polygon && !hasCasingHdr)
+            {
+                uint32_t areaCullThreshold = getPolygonAreaCullThreshold(zoom);
+                if (areaCullThreshold > 0 && (uint32_t)dimX * (uint32_t)dimY < areaCullThreshold)
+                {
+                    p = payload + ps;
+                    continue;
+                }
+            }
+            if (featurePool.size() < MAX_FEATURE_POOL_SIZE)
+            {
+                uint16_t poolIdx = (uint16_t)featurePool.size();
+                bool hasCasing = hasCasingHdr;
+                featurePool.push_back({(uint8_t*)payload, (NavGeomType)geomType, ps, cc, screenX, screenY, colorRgb565, (uint8_t)(wp & 0x7F), hasCasing, bx1, by1, bx2, by2, (uint8_t)(zp & 0x0F), false});
+                uint8_t priority = zp & 0x0F;
+                if (priority < 16)
+                {
+                    if (geomType == (uint8_t)NavGeomType::Text)
+                        layersText[priority].push_back(poolIdx);
+                    else
+                        layers[priority].push_back(poolIdx);
+                    if (geomType == (uint8_t)NavGeomType::LineString && hasCasing)
+                        layersCasing[priority].push_back(poolIdx);
+                }
+            }
+        }
+        p = payload + ps;
+    }
+}
+
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+/**
+ * @brief Paints the priority-0 ground polygons that cover a whole tile with the PPA.
+ *
+ * @details Runs before the first CPU raster write of the pass. Only features whose decoded
+ *          bounding box covers the entire tile and that have no rings (holes) are candidates;
+ *          anything else stays in the scanline path. Filled features are marked so
+ *          renderVectorPolygon() skips their fill. Each tile's cache lines are invalidated
+ *          (M2C) before its DMA write, so the rest of the sprite keeps its contents.
+ *
+ * @return Number of tiles painted by DMA.
+ */
+uint32_t Maps::ppaFillPrio0Tiles()
+{
+    if (!ppaFillClient)
+        return 0;
+
+    uint8_t* buf = static_cast<uint8_t*>(mapTempSprite.getBuffer());
+    if (!buf)
+        return 0;
+
+    // tileWidth/tileHeight are the map sprite dimensions; the source tiles are
+    // mapTileSize square inside it.
+    const uint32_t spriteW = (uint32_t)tileWidth;
+    const uint32_t spriteH = (uint32_t)tileHeight;
+    const uint32_t tileSize = (uint32_t)mapTileSize;
+    uint32_t filled = 0;
+
+    for (uint16_t idx : layers[0])
+    {
+        FeatureRef& feat = featurePool[idx];
+        if (feat.ppaFilled || feat.geomType != NavGeomType::Polygon)
+            continue;
+        if (feat.coordCount < 3 || feat.coordCount > MAX_POLYGON_POINTS)
+            continue;
+        if (feat.coordCount * 2 > decodedCoords.capacity())
+            continue;
+        if (feat.tileOffsetX < 0 || feat.tileOffsetY < 0)
+            continue;
+        if ((uint32_t)feat.tileOffsetX + tileSize > spriteW || (uint32_t)feat.tileOffsetY + tileSize > spriteH)
+            continue;
+
+        int16_t* coords = decodedCoords.data();
+        uint8_t* p = feat.ptr;
+        const uint8_t* coordEnd = feat.ptr + feat.payloadSize;
+        int32_t curX = 0;
+        int32_t curY = 0;
+        bool coordsOk = true;
+        for (uint16_t i = 0; i < feat.coordCount; i++)
+        {
+            int32_t dX;
+            int32_t dY;
+            if (!VectMapReader::readVarInt(p, coordEnd, dX) || !VectMapReader::readVarInt(p, coordEnd, dY))
+            {
+                coordsOk = false;
+                break;
+            }
+            curX += VectMapReader::decodeZigZag(dX);
+            curY += VectMapReader::decodeZigZag(dY);
+            coords[i * 2] = (int16_t)(feat.tileOffsetX + (curX >> 4));
+            coords[i * 2 + 1] = (int16_t)(feat.tileOffsetY + (curY >> 4));
+        }
+
+        if (!coordsOk)
+            continue;
+
+        int minPx = INT_MAX;
+        int maxPx = INT_MIN;
+        int minPy = INT_MAX;
+        int maxPy = INT_MIN;
+        for (uint16_t i = 0; i < feat.coordCount; i++)
+        {
+            const int cx = coords[i * 2];
+            const int cy = coords[i * 2 + 1];
+            if (cx < minPx)
+                minPx = cx;
+            if (cx > maxPx)
+                maxPx = cx;
+            if (cy < minPy)
+                minPy = cy;
+            if (cy > maxPy)
+                maxPy = cy;
+        }
+
+        // Only a ring whose bounding box covers the whole tile is replaceable by a
+        // rectangle fill; every other polygon keeps the scanline path.
+        const int tileX0 = (int)feat.tileOffsetX;
+        const int tileY0 = (int)feat.tileOffsetY;
+        if (minPx > tileX0 || minPy > tileY0 ||
+            maxPx < tileX0 + (int)tileSize - 1 || maxPy < tileY0 + (int)tileSize - 1)
+            continue;
+
+        // A single ring is the polygon itself, so a rectangle fill still matches the
+        // CPU result. Two or more rings mean holes, which a rectangle would paint over.
+        const size_t ringOffset = (size_t)(p - feat.ptr);
+        if (ringOffset + 2 <= feat.payloadSize)
+        {
+            const size_t ringBytesAvail = feat.payloadSize - ringOffset;
+            const uint16_t ringCount = (uint16_t)(p[0] | (p[1] << 8));
+            if (ringCount > 1 && (size_t)(2 + (size_t)ringCount * 2) <= ringBytesAvail)
+                continue;
+        }
+
+        esp_cache_msync(buf + ((size_t)feat.tileOffsetY * spriteW + feat.tileOffsetX) * 2,
+                        (size_t)tileSize * tileSize * 2,
+                        ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+        ppa_fill_oper_config_t cfg = {};
+        cfg.fill_argb_color.val = spriteColorToArgb8888(feat.color);
+        cfg.out.buffer = buf;
+        cfg.out.buffer_size = spriteW * spriteH * 2;
+        cfg.out.pic_w = spriteW;
+        cfg.out.pic_h = spriteH;
+        cfg.out.block_offset_x = (uint32_t)feat.tileOffsetX;
+        cfg.out.block_offset_y = (uint32_t)feat.tileOffsetY;
+        cfg.out.fill_cm = PPA_FILL_COLOR_MODE_RGB565;
+        cfg.fill_block_w = tileSize;
+        cfg.fill_block_h = tileSize;
+        cfg.mode = PPA_TRANS_MODE_BLOCKING;
+        if (ppa_do_fill(ppaFillClient, &cfg) != ESP_OK)
+            continue;
+
+        feat.ppaFilled = true;
+        filled++;
+    }
+
+    return filled;
+}
+#endif
+
+/**
+ * @brief Fetches and decodes a single vector tile from cache or storage.
+ *
+ * @param tileX   The global X index of the tile.
+ * @param tileY   The global Y index of the tile.
+ * @param zoom    The current map zoom level.
+ * @param screenX The horizontal pixel offset on the target sprite.
+ * @param screenY The vertical pixel offset on the target sprite.
+ * @param map     The target sprite (unused, kept for API compatibility).
+ */
+void Maps::renderVectorTile(uint32_t tileX, uint32_t tileY, uint8_t zoom, int16_t screenX, int16_t screenY, MapCanvas &map)
+{
+    size_t dataSize = 0;
+    const int64_t loadMarkUs = esp_timer_get_time();
+    uint8_t* data = vectorCacheLookupOrLoad(tileX, tileY, zoom, dataSize);
+    const uint32_t loadUs = (uint32_t)(esp_timer_get_time() - loadMarkUs);
+    decLoadUs += loadUs;
+    if (loadUs > decLoadMaxUs)
+        decLoadMaxUs = loadUs;
+    if (!data || dataSize < NAV_TILE_HDR_SIZE)
+        return;
+    const int64_t decodeMarkUs = esp_timer_get_time();
+    decodeVectorFeatures(data, dataSize, screenX, screenY, zoom);
+    decDecUs += (uint32_t)(esp_timer_get_time() - decodeMarkUs);
 }

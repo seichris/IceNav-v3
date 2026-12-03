@@ -2,171 +2,423 @@
  * @file lvglSetup.cpp
  * @author Jordi Gauchía (jgauchia@jgauchia.com)
  * @brief  LVGL Screen implementation
- * @version 0.2.2
- * @date 2025-05
+ * @version 0.3.3
+ * @date 2026-10
  */
 
+#include "lvglSubjects.hpp"
 #include "lvglSetup.hpp"
+#include "../../../include/hal.hpp"
+#include "display.hpp"
+#include "power.hpp"
+#include "input.hpp"
+#include "i2c_espidf.hpp"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
+#include "gpsMath.hpp"
 
-lv_display_t *display;
+static const char *TAG = "LVGL";
 
-lv_obj_t *searchSatScreen; // Search Satellite Screen
-lv_style_t styleThemeBkg;  // New Main Background Style
-lv_style_t styleObjectBkg; // New Objects Background Color
-lv_style_t styleObjectSel; // New Objects Selected Color
+extern void triggerMapRedraw();
 
-lv_group_t *scrGroup;     // Screen group
-lv_group_t *keyGroup;     // GPIO group
-lv_obj_t *powerMsg;       // Power Message
+volatile bool twoFingerGesture = false; /**< True while two touch points are reported; suppresses single-finger scroll during pinch/rotate. */
 
-Power power;
-uint32_t DOUBLE_TOUCH_EVENT;
+SemaphoreHandle_t lvgl_mutex = NULL;
+
+lv_display_t *display_drv; /**< LVGL display driver */
+
+lv_obj_t *searchSatScreen; /**< Search Satellite Screen object. */
+lv_obj_t *splashScr;       /**< Splash Screen object. */
+lv_style_t styleThemeBkg;  /**< Main background style object. */
+lv_style_t styleObjectBkg; /**< Object background style. */
+lv_style_t styleAccent;    /**< Accent color style for checked states. */
+
+lv_group_t *scrGroup;   /**< LVGL group for screen. */
+lv_group_t *keyGroup;   /**< LVGL group for GPIO keys. */
+
+uint32_t DOUBLE_TOUCH_EVENT; /**< Event identifier for double touch gesture. */
+
+Maps mapView;
 
 /**
- * @brief LVGL display update
- *
+ * @brief LVGL round callback for T4-S3
  */
-void IRAM_ATTR displayFlush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
-{ 
-  uint32_t w = (area->x2 - area->x1 + 1);
-  uint32_t h = (area->y2 - area->y1 + 1);
-
-  tft.setSwapBytes(true);
-  tft.setAddrWindow(area->x1, area->y1, w, h);
-  tft.pushImageDMA(area->x1, area->y1, area->x2 - area->x1 + 1, area->y2 - area->y1 + 1, (uint16_t*)px_map);
-  tft.setSwapBytes(false);
-
-  lv_display_flush_ready(disp);
+static void lvglRounderCb(lv_event_t *event)
+{
+    lv_area_t *area = (lv_area_t*)lv_event_get_param(event);
+    
+    // make sure all coordinates are even
+    if (area->x1 & 1)
+        area->x1--;
+    if (!(area->x2 & 1))
+        area->x2++;
+    if (area->y1 & 1)
+        area->y1--;
+    if (!(area->y2 & 1))
+        area->y2++;
 }
 
 /**
- * @brief LVGL touch read
+ * @brief LVGL display flush callback.
  *
+ * @details Updates the specified area of the display with the provided pixel map.
+ * 			Flush callback for an LVGL display driver, and utilizes DMA for fast image transfer.
+ *
+ * @param disp   Pointer to the LVGL display driver.
+ * @param area   Area of the display to update.
+ * @param px_map Pointer to the pixel data to be displayed.
+ */
+void IRAM_ATTR displayFlush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+{
+    DisplayArea flushArea = { area->x1, area->y1, area->x2, area->y2 };
+    display().flush(flushArea, reinterpret_cast<uint16_t*>(px_map));
+    lv_display_flush_ready(disp);
+}
+
+/**
+ * @brief LVGL flush wait callback.
+ *
+ * @details Blocks until the in-flight DMA transfer started by displayFlush has
+ *          finished, before LVGL reuses a draw buffer. Overlaps rasterisation
+ *          of the next frame with the previous DMA transfer.
+ *
+ * @param disp Pointer to the LVGL display driver.
+ */
+void displayFlushWait(lv_display_t *disp)
+{
+    LV_UNUSED(disp);
+    display().waitFlushDone();
+}
+
+#ifdef PANEL_BUS_DSI
+/**
+ * @brief Binds LVGL directly to the two DSI panel framebuffers.
+ *
+ * @details LVGL renders into the framebuffer not currently being scanned;
+ *          the completed frame is presented at the next DSI frame boundary.
+ *
+ * @return true if both panel framebuffers were bound.
+ */
+static bool bindDsiPanelBuffers()
+{
+    auto panel = static_cast<PANEL_TYPE *>(tft.getPanel());
+    void *fb0 = nullptr;
+    void *fb1 = nullptr;
+    if (panel == nullptr || !panel->getFrameBuffers(&fb0, &fb1))
+        return false;
+    if (((uintptr_t)fb0 & (LV_DRAW_BUF_ALIGN - 1)) != 0 ||
+        ((uintptr_t)fb1 & (LV_DRAW_BUF_ALIGN - 1)) != 0)
+    {
+        ESP_LOGE(TAG, "DSI: panel framebuffers are not %d-byte aligned", LV_DRAW_BUF_ALIGN);
+        return false;
+    }
+    const uint32_t size = (uint32_t)TFT_WIDTH * TFT_HEIGHT * lv_color_format_get_size(LV_COLOR_FORMAT_NATIVE);
+    if (panel->lastPresentedIndex() == 0)
+        lv_display_set_buffers(display_drv, (lv_color_t *)fb1, (lv_color_t *)fb0, size, LV_DISPLAY_RENDER_MODE_FULL);
+    else
+        lv_display_set_buffers(display_drv, (lv_color_t *)fb0, (lv_color_t *)fb1, size, LV_DISPLAY_RENDER_MODE_FULL);
+    return true;
+}
+
+static void bindBuffersForRotation(lv_display_rotation_t rotation)
+{
+    if (rotation == LV_DISPLAY_ROTATION_0)
+        bindDsiPanelBuffers();
+    else
+    {
+        static lv_color_t *rotatedBuf1 = nullptr;
+        static lv_color_t *rotatedBuf2 = nullptr;
+        const uint32_t size = (uint32_t)TFT_WIDTH * TFT_HEIGHT * lv_color_format_get_size(LV_COLOR_FORMAT_NATIVE);
+        if (rotatedBuf1 == nullptr)
+            rotatedBuf1 = (lv_color_t *)heap_caps_aligned_alloc(64, size, MALLOC_CAP_SPIRAM);
+        if (rotatedBuf2 == nullptr)
+            rotatedBuf2 = (lv_color_t *)heap_caps_aligned_alloc(64, size, MALLOC_CAP_SPIRAM);
+        if (rotatedBuf1 != nullptr && rotatedBuf2 != nullptr)
+            lv_display_set_buffers(display_drv, rotatedBuf1, rotatedBuf2, size, LV_DISPLAY_RENDER_MODE_FULL);
+    }
+}
+#endif
+
+/**
+ * @brief Sets the display rotation and re-binds the LVGL draw buffers.
+ *
+ * @details Normal orientation uses the panel framebuffers directly; LVGL uses
+ *          PSRAM buffers for rotated output, which needs a physical re-projection.
+ *
+ * @param rotation New display rotation.
+ */
+void lvglSetDisplayRotation(lv_display_rotation_t rotation)
+{
+#ifdef PANEL_BUS_DSI
+    bindBuffersForRotation(rotation);
+#endif
+    lv_display_set_rotation(display_drv, rotation);
+}
+
+/**
+ * @brief Re-binds the LVGL draw buffers without changing the rotation.
+ *
+ * @details The DSI panel frees and recreates its frame buffers on every sleep
+ *          cycle, so the binding has to be refreshed after resume.
+ */
+void lvglRestoreDrawBuffers()
+{
+#ifdef PANEL_BUS_DSI
+    bindBuffersForRotation(lv_display_get_rotation(display_drv));
+#endif
+}
+
+/**
+ * @brief Reads and processes LVGL touch input, handling gestures and events.
+ *
+ * @param indev_driver Pointer to the LVGL input device driver.
+ * @param data Pointer to the structure that will be populated with touch data.
  */
 void IRAM_ATTR touchRead(lv_indev_t *indev_driver, lv_indev_data_t *data)
 {
-  lgfx::touch_point_t touchRaw[TOUCH_MAX_POINTS];
-  static lgfx::touch_point_t touchPrev[TOUCH_MAX_POINTS];
-  static bool prevValid = false;
-  static bool pinchActive = false;
-  static int lastZoomDir = ZOOM_NONE;    
-  static unsigned long lastTime = 0;
+    TouchPoint touchRaw[TOUCH_MAX_POINTS];
+    static TouchPoint touchPrev[TOUCH_MAX_POINTS];
+    static bool prevValid = false;
+    static bool pinchActive = false;
+    static int lastZoomDir = ZOOM_NONE;
+    static bool rotationLocked = false;
+    static bool zoomLocked = false;
+    static unsigned long lastTime = 0;
+    
+    // Variables for drag detection
+    static int16_t startX = -1, startY = -1;
+    static bool isDrag = false;
+    const int DRAG_THRESHOLD = 30; // Increased threshold to 30px
 
-  int count = tft.getTouch(touchRaw, TOUCH_MAX_POINTS);
+    int count = 0;
+    static lv_indev_state_t lastTouchState = LV_INDEV_STATE_RELEASED;
+    static lv_point_t lastTouchPoint = {0, 0};
 
-  unsigned long now = millis();
-  float dt_ms = (now > lastTime) ? (float)(now - lastTime) : 1.0f;
-
-  if (count == 0)
-  {
-    data->state = LV_INDEV_STATE_RELEASED;
-
-    if (pinchActive && lastZoomDir != 0)
+    // If the controller could not be read (e.g. shared bus busy), hold the last
+    // reported state to avoid glitching the long-press timer.
+    int read = input().readTouch(touchRaw, TOUCH_MAX_POINTS);
+    if (read < 0)
     {
-      if (lastZoomDir == ZOOM_IN)
-        lv_obj_send_event(btnZoomIn,LV_EVENT_CLICKED,NULL);
-      else if (lastZoomDir == ZOOM_OUT)
-        lv_obj_send_event(btnZoomOut,LV_EVENT_CLICKED,NULL);
+        data->state = lastTouchState;
+        data->point = lastTouchPoint;
+        return;
     }
-    pinchActive = false;
-    prevValid = false;
-    lastZoomDir = ZOOM_NONE;
-    lastTime = now;
+    count = read;
 
-    if (countTouchReleases)
-    {
-      countTouchReleases = false;
-      uint32_t touchReleaseTime = millis();
-      if (!firstTouchReleaseTime)
-        firstTouchReleaseTime = touchReleaseTime;
-      numberTouchReleases++;
-    }
+    unsigned long now = millisIDF();
+    float dt_ms = (now > lastTime) ? (float)(now - lastTime) : 1.0f;
 
-    if (millis() - firstTouchReleaseTime > TOUCH_DOUBLE_TOUCH_INTERVAL)
+    if (count == 0)
     {
-      if (numberTouchReleases == 2)
-      {
-        if (activeTile == MAP)
-          lv_obj_send_event(mapTile, (lv_event_code_t)DOUBLE_TOUCH_EVENT, NULL);
-      }
+        data->state = LV_INDEV_STATE_RELEASED;
+        lastTouchState = LV_INDEV_STATE_RELEASED;
+        startX = -1;
 
-      numberTouchReleases = 0;
-      firstTouchReleaseTime = 0;
-    }  
-  }
-  else
-  {
-    if (count == 1)
-    {
-      if (lv_display_get_rotation(display) == LV_DISPLAY_ROTATION_0)
-      {
-        data->point.x = touchRaw[count-1].x;
-        data->point.y = touchRaw[count-1].y;
-      }
-      else if (lv_display_get_rotation(display) == LV_DISPLAY_ROTATION_270)
-      {
-        data->point.x = TFT_WIDTH - touchRaw[count-1].y;
-        data->point.y = touchRaw[count-1].x;
-      }
-
-      countTouchReleases = true;
-      pinchActive = false;
-      prevValid = false;
-      lastZoomDir = ZOOM_NONE;
-      lastTime = now;
-      data->state = LV_INDEV_STATE_PRESSED;
-    }
-    else if (count == 2)
-    {
-      if (prevValid)
-      {
-        zoom_dir zoomDir = pinchZoom(touchPrev, touchRaw, dt_ms);
-        if (zoomDir != ZOOM_NONE && showMapToolBar)
+        if (pinchActive && lastZoomDir != 0)
         {
-          pinchActive = true;
-          lastZoomDir = zoomDir;
+            if (lastZoomDir == ZOOM_IN)
+                lv_obj_send_event(btnZoomIn,LV_EVENT_CLICKED,NULL);
+            else if (lastZoomDir == ZOOM_OUT)
+                lv_obj_send_event(btnZoomOut,LV_EVENT_CLICKED,NULL);
         }
-      }
-      touchPrev[0] = touchRaw[0];
-      touchPrev[1] = touchRaw[1];
-      prevValid = true;
-      lastTime = now;
+        pinchActive = false;
+        prevValid = false;
+        lastZoomDir = ZOOM_NONE;
+        rotationLocked = false;
+        zoomLocked = false;
+        twoFingerGesture = false;
+        lastTime = now;
+
+        if (countTouchReleases)
+        {
+            countTouchReleases = false;
+
+            if (!isDrag)
+            {
+                uint32_t touchReleaseTime = millisIDF();
+                if (!firstTouchReleaseTime)
+                {
+                    firstTouchReleaseTime = touchReleaseTime;
+                    lastTouchReleaseTime = touchReleaseTime;
+                    numberTouchReleases++;
+                }
+                else if (touchReleaseTime - lastTouchReleaseTime >= TOUCH_DOUBLE_TAP_MIN_INTERVAL
+                         && numberTouchReleases < 2)
+                {
+                    lastTouchReleaseTime = touchReleaseTime;
+                    numberTouchReleases++;
+                }
+            }
+            else
+            {
+                numberTouchReleases = 0;
+                firstTouchReleaseTime = 0;
+                lastTouchReleaseTime = 0;
+            }
+            isDrag = false;
+        }
+
+        if (firstTouchReleaseTime && millisIDF() - firstTouchReleaseTime > TOUCH_DOUBLE_TOUCH_INTERVAL)
+        {
+            if (numberTouchReleases == 2)
+            {
+                if (activeTile == MAP)
+                    lv_obj_send_event(mapTile, (lv_event_code_t)DOUBLE_TOUCH_EVENT, NULL);
+            }
+
+            numberTouchReleases = 0;
+            firstTouchReleaseTime = 0;
+            lastTouchReleaseTime = 0;
+        }
     }
-  }
+    else
+    {
+        if (count == 1)
+        {
+#ifdef PANEL_BUS_DSI
+            if (lv_display_get_rotation(display_drv) == LV_DISPLAY_ROTATION_90)
+            {
+                data->point.x = (TFT_WIDTH - 1) - touchRaw[count-1].x;
+                data->point.y = (TFT_HEIGHT - 1) - touchRaw[count-1].y;
+            }
+            else
+            {
+                data->point.x = touchRaw[count-1].x;
+                data->point.y = touchRaw[count-1].y;
+            }
+#else
+            if (lv_display_get_rotation(display_drv) == LV_DISPLAY_ROTATION_0)
+            {
+                data->point.x = touchRaw[count-1].x;
+                data->point.y = touchRaw[count-1].y;
+            }
+            else if (lv_display_get_rotation(display_drv) == LV_DISPLAY_ROTATION_270)
+            {
+                data->point.x = TFT_WIDTH - touchRaw[count-1].y;
+                data->point.y = touchRaw[count-1].x;
+            }
+#endif
+
+            if (startX == -1)
+            {
+                startX = data->point.x;
+                startY = data->point.y;
+                isDrag = false;
+            }
+            else if (!isDrag)
+            {
+                if (abs(data->point.x - startX) > DRAG_THRESHOLD || abs(data->point.y - startY) > DRAG_THRESHOLD)
+                    isDrag = true;
+            }
+
+            countTouchReleases = true;
+            pinchActive = false;
+            prevValid = false;
+            lastZoomDir = ZOOM_NONE;
+            rotationLocked = false;
+            zoomLocked = false;
+            lastTime = now;
+            data->state = LV_INDEV_STATE_PRESSED;
+            lastTouchState = LV_INDEV_STATE_PRESSED;
+            lastTouchPoint = data->point;
+        }
+        else if (count == 2)
+        {
+            countTouchReleases = false;
+            numberTouchReleases = 0;
+            firstTouchReleaseTime = 0;
+            lastTouchReleaseTime = 0;
+            twoFingerGesture = true;
+
+            TouchPoint touchMapped[2];
+#ifdef PANEL_BUS_DSI
+            for (int i = 0; i < 2; i++)
+            {
+                if (lv_display_get_rotation(display_drv) == LV_DISPLAY_ROTATION_90)
+                {
+                    touchMapped[i].x = touchRaw[i].y;
+                    touchMapped[i].y = (TFT_WIDTH - 1) - touchRaw[i].x;
+                }
+                else
+                {
+                    touchMapped[i].x = touchRaw[i].x;
+                    touchMapped[i].y = touchRaw[i].y;
+                }
+            }
+#else
+            touchMapped[0] = touchRaw[0];
+            touchMapped[1] = touchRaw[1];
+#endif
+
+            if (prevValid)
+            {
+                if (showMapToolBar && !zoomLocked)
+                {
+                    float rotDelta = pinchRotate(touchPrev, touchMapped);
+                    if (rotDelta != 0.0f)
+                    {
+                        rotationLocked = true;
+                        mapView.followGps = false;
+                        mapView.manualHeading -= rotDelta;
+                        if (mapView.manualHeading >= 360.0f) mapView.manualHeading -= 360.0f;
+                        if (mapView.manualHeading <    0.0f) mapView.manualHeading += 360.0f;
+                        mapView.redrawMap = true;
+                        triggerMapRedraw();
+                    }
+                }
+                if (!rotationLocked)
+                {
+                    zoom_dir zoomDir = pinchZoom(touchPrev, touchMapped, dt_ms);
+                    if (zoomDir != ZOOM_NONE && showMapToolBar)
+                    {
+                        zoomLocked = true;
+                        pinchActive = true;
+                        lastZoomDir = zoomDir;
+                    }
+                }
+            }
+            touchPrev[0] = touchMapped[0];
+            touchPrev[1] = touchMapped[1];
+            prevValid = true;
+            lastTime = now;
+        }
+    }
 }
 
-#ifdef TDECK_ESP32S3 
+#ifdef TDECK_ESP32S3
+
 /**
- * @brief LVGL T-DECK keyboard read
+ * @brief Reads a key value from the T-DECK keyboard via I2C.
  *
+ * @return The key value read from the keyboard.
  */
 uint32_t keypadGetKey()
 {
-  char key_ch = 0;
-  Wire.requestFrom(0x55, 1);
-  while (Wire.available() > 0) 
-  {
-    key_ch = Wire.read();
-  }
-  return key_ch;
+    uint8_t key_ch = 0;
+    i2c.readBytesRaw(0x55, &key_ch, 1);
+    return key_ch;
 }
 
 /**
- * @brief LVGL T-DECK keyboard read
+ * @brief Reads key input from the T-DECK keyboard for LVGL input device.
  *
+ * @param indev_driver Pointer to the LVGL input device driver.
+ * @param data Pointer to the structure that will be populated with key data.
  */
 void IRAM_ATTR keypadRead(lv_indev_t *indev_driver, lv_indev_data_t *data)
 {
-  static uint32_t last_key = 0;
-  uint32_t act_key;
-  act_key = keypadGetKey();
-  if (act_key != 0) 
-  {
-    data->state = LV_INDEV_STATE_PRESSED;
-    last_key = act_key;
-  } 
-  else 
-    data->state = LV_INDEV_STATE_RELEASED;
+    static uint32_t last_key = 0;
+    uint32_t act_key;
+    act_key = keypadGetKey();
+    if (act_key != 0) 
+    {
+        data->state = LV_INDEV_STATE_PRESSED;
+        last_key = act_key;
+    } 
+    else 
+        data->state = LV_INDEV_STATE_RELEASED;
 
     data->key = last_key;
 }
@@ -174,75 +426,65 @@ void IRAM_ATTR keypadRead(lv_indev_t *indev_driver, lv_indev_data_t *data)
 
 #ifdef POWER_SAVE
 
-extern const uint8_t BOARD_BOOT_PIN;
 
 /**
-* @brief LVGL GPIO read
-*
-*/
+ * @brief Reads GPIO button state for LVGL input device.
+ *
+ * @param indev_driver Pointer to the LVGL input device driver.
+ * @param data Pointer to the structure that will be populated with key data.
+ */
 void IRAM_ATTR gpioRead(lv_indev_t *indev_driver, lv_indev_data_t *data)
 {
-  uint8_t currentStat = gpioGetBut();
+    uint8_t currentStat = gpioGetBut();
 
-  if (currentStat == 0)
-  {
-    data->key = LV_KEY_ENTER;
-    data->state = LV_INDEV_STATE_PRESSED;
-  }
-  else
-  {
-    data->key = 0;
-    data->state = LV_INDEV_STATE_RELEASED;
-  }
+    if (currentStat == 0)
+    {
+        data->key = LV_KEY_ENTER;
+        data->state = LV_INDEV_STATE_PRESSED;
+    }
+    else
+    {
+        data->key = 0;
+        data->state = LV_INDEV_STATE_RELEASED;
+    }
 }
 
 /**
-* @brief LVGL GPIO long read event
-*
-*/
+ * @brief Handles LVGL GPIO long press event for shutdown message and device power-off.
+ *
+ * @param event Pointer to the LVGL event structure.
+ */
 void gpioLongEvent(lv_event_t *event)
 {
-  powerMsg = lv_msgbox_create(lv_scr_act());
-  lv_obj_set_width(powerMsg,TFT_WIDTH);
-  lv_obj_set_align(powerMsg,LV_ALIGN_CENTER);
-  lv_obj_set_style_text_font(powerMsg, fontDefault, 0);
-  lv_obj_t *labelText = lv_msgbox_get_content(powerMsg);
-  lv_obj_set_style_text_align(labelText, LV_TEXT_ALIGN_CENTER, 0);
-  lv_msgbox_add_text(powerMsg, LV_SYMBOL_WARNING " This device will shutdown shortly");
-  lv_obj_invalidate(powerMsg);
-  lv_refr_now(display);
-  vTaskDelay(2000);
-  power.deviceShutdown();
+    showMsg(LV_SYMBOL_WARNING, " This device will shutdown shortly");
+    vTaskDelay(2000);
+    power().shutdown();
 }
 
 /**
-* @brief LVGL GPIO short read event
-*
-*/
+ * @brief Handles LVGL GPIO short press event for sleep message and device suspend.
+ *
+ * @param event Pointer to the LVGL event structure.
+ */
 void gpioClickEvent(lv_event_t *event)
 {
-  lv_indev_reset_long_press(lv_indev_active());
-  lv_indev_reset(NULL,lv_scr_act());
-  powerMsg = lv_msgbox_create(lv_scr_act());
-  lv_obj_set_width(powerMsg,TFT_WIDTH);
-  lv_obj_set_align(powerMsg,LV_ALIGN_CENTER);
-  lv_obj_set_style_text_font(powerMsg, fontDefault, 0);
-  lv_obj_t *labelText = lv_msgbox_get_content(powerMsg);
-  lv_obj_set_style_text_align(labelText, LV_TEXT_ALIGN_CENTER, 0);
-  lv_msgbox_add_text(powerMsg, LV_SYMBOL_WARNING " This device will sleep shortly");
-  lv_obj_invalidate(powerMsg);
-  lv_refr_now(display);
-  vTaskDelay(2000);
-  power.deviceSuspend();
+    showMsg(LV_SYMBOL_WARNING, " This device will sleep shortly");
+    vTaskDelay(2000);
+    power().suspend();
 }
 
 /**
-* @brief LVGL GPIO read
-*
-*/
+ * @brief Reads the state of the GPIO button pin.
+ *
+ * @return The current state of the GPIO button pin (0 = pressed).
+ */
 uint8_t gpioGetBut()
 {
-  return digitalRead(BOARD_BOOT_PIN);
+    #ifdef INVERT_BOOT_PIN
+        return !gpio_get_level((gpio_num_t)BOARD_BOOT_PIN);
+    #else
+        return gpio_get_level((gpio_num_t)BOARD_BOOT_PIN);
+    #endif
 }
 
 #endif
@@ -255,164 +497,226 @@ uint8_t gpioGetBut()
  */
 void applyModifyTheme(lv_theme_t *th, lv_obj_t *obj)
 {
-  LV_UNUSED(th);
-  if (!lv_obj_check_type(obj, &lv_led_class))
-  {
-    if (!lv_obj_check_type(obj, &lv_button_class))
-      lv_obj_add_style(obj, &styleThemeBkg, 0);
-    if (lv_obj_check_type(obj, &lv_button_class))
-      lv_obj_add_style(obj, &styleObjectBkg, 0);
-    if (lv_obj_check_type(obj, &lv_switch_class))
+    LV_UNUSED(th);
+    if (!lv_obj_check_type(obj, &lv_led_class))
     {
-      lv_obj_add_style(obj, &styleObjectBkg, 0);
-      lv_obj_add_style(obj, &styleObjectBkg, LV_PART_INDICATOR | LV_STATE_CHECKED);
+        if (!lv_obj_check_type(obj, &lv_button_class))
+            lv_obj_add_style(obj, &styleThemeBkg, 0);
+        if (lv_obj_check_type(obj, &lv_button_class))
+            lv_obj_add_style(obj, &styleObjectBkg, 0);
+        if (lv_obj_check_type(obj, &lv_switch_class))
+        {
+            lv_obj_add_style(obj, &styleObjectBkg, 0);
+            lv_obj_add_style(obj, &styleAccent, LV_PART_MAIN | LV_STATE_CHECKED);
+            lv_obj_add_style(obj, &styleAccent, LV_PART_INDICATOR | LV_STATE_CHECKED);
+        }
     }
-    if (lv_obj_check_type(obj, &lv_checkbox_class))
-    {
-      lv_obj_add_style(obj, &styleThemeBkg, LV_PART_INDICATOR | LV_STATE_DEFAULT);
-      lv_obj_add_style(obj, &styleObjectBkg, LV_PART_INDICATOR | LV_STATE_CHECKED);
-    }
-  }
 }
 
 /**
- * @brief Custom Dark theme
+ * @brief Apply Custom Dark theme styles to the given object.
  *
+ * @details Assigns custom styles to various LVGL objects (button, switch, etc.)
+ *
+ * @param th  Pointer to the LVGL theme (unused).
+ * @param obj Pointer to the LVGL object to style.
  */
 void modifyTheme()
 {
-  /*Initialize the styles*/
-  lv_style_init(&styleThemeBkg);
-  lv_style_set_bg_color(&styleThemeBkg, lv_color_black());
-  lv_style_set_border_color(&styleThemeBkg, lv_color_hex(objectColor));
-  lv_style_init(&styleObjectBkg);
-  lv_style_set_bg_color(&styleObjectBkg, lv_color_hex(objectColor));
-  lv_style_set_border_color(&styleObjectBkg, lv_color_hex(objectColor));
-  lv_style_init(&styleObjectSel);
-  lv_style_set_bg_color(&styleObjectSel, lv_color_hex(0x757575));
-  
-  /*Initialize the new theme from the current theme*/
-  lv_theme_t *th_act = lv_disp_get_theme(NULL);
-  static lv_theme_t th_new;
-  th_new = *th_act;
-  
-  /*Set the parent theme and the style apply callback for the new theme*/
-  lv_theme_set_parent(&th_new, th_act);
-  lv_theme_set_apply_cb(&th_new, applyModifyTheme);
-  
-  /*Assign the new theme to the current display*/
-  lv_disp_set_theme(NULL, &th_new);
+    /*Initialize the styles*/
+    lv_style_init(&styleThemeBkg);
+    lv_style_set_bg_color(&styleThemeBkg, lv_color_black());
+    lv_style_set_border_color(&styleThemeBkg, lv_color_hex(objectColor));
+    lv_style_init(&styleObjectBkg);
+    lv_style_set_bg_color(&styleObjectBkg, lv_color_hex(objectColor));
+    lv_style_set_border_color(&styleObjectBkg, lv_color_hex(objectColor));
+    lv_style_init(&styleAccent);
+    lv_style_set_bg_color(&styleAccent, lv_color_hex(accentColor));
+    lv_style_set_border_color(&styleAccent, lv_color_hex(accentColor));
+    
+    /*Initialize the new theme from the current theme*/
+    lv_theme_t *th_act = lv_display_get_theme(NULL);
+    static lv_theme_t *th_new = nullptr;
+    if (th_new == nullptr)
+    {
+        th_new = lv_theme_create();
+        lv_theme_copy(th_new, th_act);
+        lv_theme_set_parent(th_new, th_act);
+        lv_theme_set_apply_cb(th_new, applyModifyTheme);
+    }
+
+    /*Assign the new theme to the current display*/
+    lv_display_set_theme(NULL, th_new);
 }
 
 /**
- * @brief Setting up tick task for lvgl
- * 
- * @param arg 
- */
-void lv_tick_task(void *arg)
-{
-  (void)arg;
-  lv_tick_inc(LV_TICK_PERIOD_MS);
-}
-
-/**
- * @brief Init LVGL
+ * @brief Setting up tick task for LVGL. Increments the LVGL tick counter.
  *
+ * @param arg Pointer to optional argument (unused).
+ */
+void lvglTickTask(void *arg)
+{
+    (void)arg;
+    lv_tick_inc(LV_TICK_PERIOD_MS);
+}
+
+/**
+ * @brief Initialize LVGL, display, input devices, themes, and main screens.
+ *
+ * @details Initialize the LVGL library, sets up the display buffers using PSRAM or RAM,
+ * 			configures input devices (touch, keypad, GPIO), applies the custom theme, creates main UI screens,
+ * 			and starts the periodic timer for LVGL ticks.
  */
 void initLVGL()
 {
-  lv_init();
+    lvgl_mutex = xSemaphoreCreateMutex();
+    lv_init();
+    initLvglSubjects();
+    initSharedStyles();
 
-  display = lv_display_create(TFT_WIDTH, TFT_HEIGHT);
-  lv_display_set_flush_cb(display, displayFlush);
-  lv_display_set_flush_wait_cb(display, NULL);
-  
-  size_t DRAW_BUF_SIZE = 0;
-  
-  #ifdef BOARD_HAS_PSRAM
-    assert(ESP.getFreePsram());
+    display_drv = lv_display_create(TFT_WIDTH, TFT_HEIGHT);
+    lv_display_set_flush_cb(display_drv, displayFlush);
+    lv_display_set_flush_wait_cb(display_drv, displayFlushWait);
 
-    if ( ESP.getPsramSize() >= 4000000 )
-      // >4Mb PSRAM
-      DRAW_BUF_SIZE = TFT_WIDTH * TFT_HEIGHT * sizeof(lv_color_t);
-    else
-      // 2Mb PSRAM
-      DRAW_BUF_SIZE = ( TFT_WIDTH * TFT_HEIGHT * sizeof(lv_color_t) / 8);
+    #ifdef T4_S3
+        lv_display_add_event_cb(display_drv, lvglRounderCb, LV_EVENT_INVALIDATE_AREA, display_drv);
+    #endif
+    
+    size_t DRAW_BUF_SIZE = 0;
+    lv_color_t *drawBuf1 = nullptr;
+    lv_color_t *drawBuf2 = nullptr;
 
-    log_v("LVGL: allocating %u bytes PSRAM for draw buffer",DRAW_BUF_SIZE * 2);
-    lv_color_t * drawBuf1 = (lv_color_t *)heap_caps_aligned_alloc(16, DRAW_BUF_SIZE, MALLOC_CAP_SPIRAM);
-    lv_color_t * drawBuf2 = (lv_color_t *)heap_caps_aligned_alloc(16, DRAW_BUF_SIZE, MALLOC_CAP_SPIRAM);
-    lv_display_set_buffers(display, drawBuf1, drawBuf2, DRAW_BUF_SIZE, LV_DISPLAY_RENDER_MODE_PARTIAL);
-  #else
-    DRAW_BUF_SIZE =  TFT_WIDTH * TFT_HEIGHT / 10  * sizeof(lv_color_t);
-    log_v("LVGL: allocating %u bytes RAM for draw buffer",DRAW_BUF_SIZE);
-    lv_color_t * drawBuf1[DRAW_BUF_SIZE / 4];
-    lv_display_set_buffers(display, drawBuf1, NULL, DRAW_BUF_SIZE, LV_DISPLAY_RENDER_MODE_PARTIAL);
-  #endif
-  
-  #ifdef TOUCH_INPUT
-    lv_indev_t *indev_drv = lv_indev_create();
-    lv_indev_set_type(indev_drv, LV_INDEV_TYPE_POINTER);
-    // lv_indev_set_long_press_time(indev_drv, 1500);
-    lv_indev_set_read_cb(indev_drv, touchRead);
-  #endif
+    #if defined(BOARD_HAS_PSRAM) || defined(CONFIG_SPIRAM_SUPPORT)
+        assert(heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
-  #ifdef TDECK_ESP32S3  
-    scrGroup = lv_group_create();
-    lv_group_set_default(scrGroup);
-    lv_indev_t *indev_keypad = lv_indev_create();
-    lv_indev_set_type(indev_keypad, LV_INDEV_TYPE_KEYPAD);
-    lv_indev_set_read_cb(indev_keypad, keypadRead);
-    lv_indev_set_group(indev_keypad, lv_group_get_default());
-  #endif
+        #ifdef T4_S3
+            // T4_S3: Use half screen buffer to save PSRAM for the 1024x1024 map canvas
+            DRAW_BUF_SIZE = (TFT_WIDTH * TFT_HEIGHT * sizeof(lv_color_t) / 2);
+        #elif defined(PANEL_BUS_DSI)
+            DRAW_BUF_SIZE = TFT_WIDTH * TFT_HEIGHT * lv_color_format_get_size(LV_COLOR_FORMAT_NATIVE);
+        #else
+            if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) >= 4000000)
+                // >4Mb PSRAM
+                DRAW_BUF_SIZE = TFT_WIDTH * TFT_HEIGHT * sizeof(lv_color_t);
+            else
+                // 2Mb PSRAM
+                DRAW_BUF_SIZE = (TFT_WIDTH * TFT_HEIGHT * sizeof(lv_color_t) / 8);
+        #endif
 
-  #ifdef POWER_SAVE
-    lv_indev_t *indev_gpio = lv_indev_create();
-    lv_indev_set_type(indev_gpio, LV_INDEV_TYPE_KEYPAD);
-    lv_indev_set_read_cb(indev_gpio, gpioRead);
-    lv_indev_set_long_press_time(indev_gpio, longPressTime);
+        #ifdef PANEL_BUS_DSI
+            if (!bindDsiPanelBuffers())
+                ESP_LOGE(TAG, "DSI: failed to bind the two panel framebuffers");
+        #else
+            ESP_LOGV(TAG, "LVGL: allocating %u bytes PSRAM for draw buffers", DRAW_BUF_SIZE * 2);
+            drawBuf1 = (lv_color_t *)heap_caps_aligned_alloc(64, DRAW_BUF_SIZE, MALLOC_CAP_SPIRAM);
+            drawBuf2 = (lv_color_t *)heap_caps_aligned_alloc(64, DRAW_BUF_SIZE, MALLOC_CAP_SPIRAM);
+            lv_display_set_buffers(display_drv, drawBuf1, drawBuf2, DRAW_BUF_SIZE, LV_DISPLAY_RENDER_MODE_PARTIAL);
+        #endif
+    #else
+        DRAW_BUF_SIZE = (TFT_WIDTH * TFT_HEIGHT / 10) * sizeof(lv_color_t);
+        ESP_LOGV(TAG, "LVGL: allocating %u bytes SRAM for draw buffer", DRAW_BUF_SIZE);
+        drawBuf1 = (lv_color_t *)heap_caps_malloc(DRAW_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        lv_display_set_buffers(display_drv, drawBuf1, NULL, DRAW_BUF_SIZE, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    #endif
 
-    keyGroup = lv_group_create();
-    lv_group_add_obj(keyGroup,lv_scr_act());
-    lv_indev_set_group(indev_gpio, keyGroup);
+    // DSI presentation uses full frames for direct double-buffer page flips.
+    #ifdef PANEL_BUS_DSI
+        lv_display_set_render_mode(display_drv, LV_DISPLAY_RENDER_MODE_FULL);
+    #endif
 
-    lv_indev_add_event_cb(indev_gpio, gpioLongEvent, LV_EVENT_LONG_PRESSED, NULL);
-    lv_indev_add_event_cb(indev_gpio, gpioClickEvent, LV_EVENT_SHORT_CLICKED, NULL);
-  #endif
-  
-  //  Create Main Timer
-  mainTimer = lv_timer_create(updateMainScreen, UPDATE_MAINSCR_PERIOD, NULL);
-  lv_timer_ready(mainTimer);
+    #ifdef TOUCH_INPUT
+        lv_indev_t *indev_drv = lv_indev_create();
+        lv_indev_set_type(indev_drv, LV_INDEV_TYPE_POINTER);
+        // lv_indev_set_long_press_time(indev_drv, 1500);
+        lv_indev_set_read_cb(indev_drv, touchRead);
+    #endif
 
-  modifyTheme();
-  
-  //  Create Screens
-  createSearchSatScr();
-  createMainScr();
-  createNotifyBar();
-  createSettingsScr();
-  createMapSettingsScr();
-  createDeviceSettingsScr();
-  createButtonBarScr();
-  createGpxDetailScreen();
-  createGpxListScreen();
-  
-  // Create and start a periodic timer interrupt to call lv_tick_inc 
-  const esp_timer_create_args_t periodic_timer_args = { .callback = &lv_tick_task, .name = "periodic_gui" };
-  esp_timer_handle_t periodic_timer;
-  ESP_ERROR_CHECK(esp_timer_create(&periodic_timer_args, &periodic_timer));
-  ESP_ERROR_CHECK(esp_timer_start_periodic(periodic_timer, LV_TICK_PERIOD_MS * 1000));
+    #ifdef TDECK_ESP32S3  
+        scrGroup = lv_group_create();
+        lv_group_set_default(scrGroup);
+        lv_indev_t *indev_keypad = lv_indev_create();
+        lv_indev_set_type(indev_keypad, LV_INDEV_TYPE_KEYPAD);
+        lv_indev_set_read_cb(indev_keypad, keypadRead);
+        lv_indev_set_group(indev_keypad, lv_group_get_default());
+    #endif
+
+    #ifdef POWER_SAVE
+        lv_indev_t *indev_gpio = lv_indev_create();
+        lv_indev_set_type(indev_gpio, LV_INDEV_TYPE_KEYPAD);
+        lv_indev_set_read_cb(indev_gpio, gpioRead);
+        lv_indev_set_long_press_time(indev_gpio, longPressTime);
+
+        keyGroup = lv_group_create();
+        lv_group_add_obj(keyGroup,lv_screen_active());
+        lv_indev_set_group(indev_gpio, keyGroup);
+
+        lv_indev_add_event_cb(indev_gpio, gpioLongEvent, LV_EVENT_LONG_PRESSED, NULL);
+        lv_indev_add_event_cb(indev_gpio, gpioClickEvent, LV_EVENT_SHORT_CLICKED, NULL);
+    #endif
+
+    modifyTheme();    
+    //  Create Screens
+    #ifdef SPLASH_FULLSCREEN
+        createLVGLSplashScreen();
+    #endif
+    createSearchSatScr();
+    createMainScr();
+    createNotifyBar();
+    createSettingsScr();
+    #if defined(BATT_ADC_UNIT) || defined(WAVESHARE_P4_35) || defined(BME280) || defined(DPS310) || defined(ENABLE_IMU) || defined(ENABLE_COMPASS)
+    createSensorScr();
+    #endif
+    createMapSettingsScr();
+    createDeviceSettingsScr();
+    createOptionsPanel();
+    createGpxDetailScreen();
+    createGpxListScreen();
+
+    // Create and start a periodic timer interrupt to call lv_tick_inc 
+    const esp_timer_create_args_t periodic_timer_args = { .callback = &lvglTickTask, .name = "periodic_gui" };
+    esp_timer_handle_t periodic_timer;
+    ESP_ERROR_CHECK(esp_timer_create(&periodic_timer_args, &periodic_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(periodic_timer, LV_TICK_PERIOD_MS * 1000));
 }
 
 /**
  * @brief Load GPS Main Screen
- *
  */
 void loadMainScreen()
 {
-  isMainScreen = true;
-  isScrolled = true;
-  isSearchingSat = false;
-  gpxAction = WPT_NONE;
-  lv_screen_load(mainScreen);
+    if (lv_display_get_rotation(display_drv) != LV_DISPLAY_ROTATION_0)
+    {
+#ifndef PANEL_BUS_DSI
+        display().setRotation(0);
+#endif
+        lvglSetDisplayRotation(LV_DISPLAY_ROTATION_0);
+    }
+    isMainScreen = true;
+    isScrolled = true;
+    isSearchingSat = false;
+    gpxAction = WPT_NONE;
+
+    if (lv_display_get_rotation(display_drv) != LV_DISPLAY_ROTATION_0)
+    {
+#ifndef PANEL_BUS_DSI
+        display().setRotation(0);
+#endif
+        lvglSetDisplayRotation(LV_DISPLAY_ROTATION_0);
+    }
+
+    lv_obj_remove_flag(menuBtn,LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(optionsScrim, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_y(optionsPanel, TFT_HEIGHT);
+    if (mapView.isMapFound)
+        lv_obj_remove_flag(navArrow, LV_OBJ_FLAG_HIDDEN);
+    else
+        lv_obj_add_flag(navArrow, LV_OBJ_FLAG_HIDDEN);
+
+    lv_screen_load(mainScreen);
+
+    /* Force notification to all observers even if values have not changed.
+       lv_subject_set_int suppresses callbacks when the value is identical;
+       widgets need to re-render their initial state after a screen transition. */
+    notifyAllSubjects();
+    triggerMapRedraw();
 }

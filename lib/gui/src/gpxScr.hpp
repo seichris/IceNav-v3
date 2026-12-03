@@ -2,8 +2,8 @@
  * @file gpxScr.hpp
  * @author Jordi Gauchía (jgauchia@jgauchia.com)
  * @brief  LVGL - GPX list screen
- * @version 0.2.2
- * @date 2025-05
+ * @version 0.3.3
+ * @date 2026-10
  */
 
 #pragma once
@@ -11,11 +11,11 @@
 #include "mainScr.hpp"
 #include "storage.hpp"
 #include "gpxParser.hpp"
-#include "buttonBar.hpp"
+#include "optionsPanel.hpp"
 
-extern String gpxFileFolder;
-extern bool gpxTrack;
-extern bool gpxWaypoint;
+extern char gpxFileFolder[128];  /**< GPX file folder path */
+extern bool gpxTrack;         /**< Track mode flag */
+extern bool gpxWaypoint;      /**< Waypoint mode flag */
 
 void loadMainScreen();
 void updateWaypoint(uint8_t action);

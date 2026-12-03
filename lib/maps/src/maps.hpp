@@ -1,177 +1,368 @@
 /**
  * @file maps.hpp
  * @author Jordi Gauchía (jgauchia@jgauchia.com) - Render Maps
- * @author @aresta - https://github.com/aresta/ESP32_GPS - Vector Maps
  * @brief  Maps draw class
- * @version 0.2.2
- * @date 2025-05
+ * @version 0.3.3
+ * @date 2026-10
  */
 
 #pragma once
 
 #include <cstdint>
 #include <vector>
-#include <map>
-#include "tft.hpp"
+#include <algorithm>
+#include <cstring>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "mapCanvas.hpp"
 #include "gpsMath.hpp"
 #include "settings.hpp"
 #include "compass.hpp"
 #include "mapVars.h"
 #include "storage.hpp"
+#include "vectMapReader.hpp"
+#include "PsramAllocator.hpp"
 
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+#include "driver/ppa.h"
+#include "esp_cache.h"
+#endif
+
+/// Height of the status bar overlay at the top of the screen, in pixels. The map
+/// viewport is what remains of the panel, and the perspective focal length is
+/// normalised against that height.
+inline constexpr int16_t statusBarHeight = 27;
+
+/// Map background colour (RGB565): sprite base colour and the blank fills left at
+/// the canvas edges by scroll/PPA.
+inline constexpr uint16_t mapBackgroundColor = 0xF7BE;
+
+/**
+ * @class Maps
+ * @brief Class for handling map rendering and display
+ */
 class Maps
 {
-  private:  
-    // Render Map
-    struct MapTile                                                        // Tile Map structure
+private:
+    struct MapTile
     {
-      char file[255];
-      uint32_t tilex;
-      uint32_t tiley;
-      uint8_t zoom;
-      double lat;
-      double lon;
+        char file[255];
+        uint32_t tilex;
+        uint32_t tiley;
+        uint8_t zoom;
+        float lat;
+        float lon;
     };
-    uint16_t lon2posx(float f_lon, uint8_t zoom, uint16_t tileSize);
-    uint16_t lat2posy(float f_lat, uint8_t zoom, uint16_t tileSize);
-    uint32_t lon2tilex(double f_lon, uint8_t zoom);
-    uint32_t lat2tiley(double f_lat, uint8_t zoom);
-    double tilex2lon(uint32_t tileX, uint8_t zoom);
-    double tiley2lat(uint32_t tileY, uint8_t zoom);
 
-    // Vector Map  
-    static const int32_t MAPBLOCK_MASK = pow(2, MAPBLOCK_SIZE_BITS) - 1;  // ...00000000111111111111
-    static const int32_t MAPFOLDER_MASK = pow(2, MAPFOLDER_SIZE_BITS) - 1;// ...00001111
-    struct Coord                                                          // Point in geographic (lat,lon) coordinates 
+    struct tileBounds
     {
-      Point32 getPoint32();
-      double lat = 0;
-      double lng = 0;
+        float lat_min;
+        float lat_max;
+        float lon_min;
+        float lon_max;
     };
-    struct Polyline                                                       // Polyline struct
-    {
-      std::vector<Point16> points;
-      BBox bbox;
-      uint16_t color;
-      uint8_t width;
-      uint8_t maxZoom;
-    }; 
-    struct Polygon                                                        // Polygon struct
-    {
-      std::vector<Point16> points;
-      BBox bbox;
-      uint16_t color;
-      uint8_t maxZoom;
-    };
-    struct MapBlock                                                       // Map square area of aprox 4096 meters side. Correspond to one single map file.
-    {
-      Point32 offset;
-      bool inView = false;
-      std::vector<Polyline> polylines;
-      std::vector<Polygon> polygons;
-    };
-    struct ViewPort                                                       // Vector map viewport structure
-    {
-      void setCenter(Point32 pcenter);
-      Point32 center;
-      BBox bbox;
-    };
-    ViewPort viewPort;                                                    // Vector map viewport
-    struct MemBlocks                                                      // MemBlocks stored in memory
-    {
-      std::map<String, u_int16_t> blocks_map; // block offset -> block index
-      std::array<MapBlock *, MAPBLOCKS_MAX> blocks;
-    };
-    MemBlocks memBlocks;                                                  // Vector file map memory blocks
-    struct MemCache                                                       // MapBlocks memory store
-    {
-      std::vector<MapBlock *> blocks;
-    };
-    MemCache memCache;                                                    // Memory Cache
-    Point32 point = viewPort.center;                                      // Vector map GPS position point
-    double lat2y(double lat);
-    double lon2x(double lon);
-    double mercatorX2lon(double x);
-    double mercatorY2lat(double y);
-    int16_t toScreenCoord(const int32_t pxy, const int32_t screenCenterxy);
-    uint32_t idx;
-    int16_t parseInt16(char *file);
-    void parseStrUntil(char *file, char terminator, char *str);
-    void parseCoords(char *file, std::vector<Point16> &points);
-    BBox parseBbox(String str);
-    MapBlock *readMapBlock(String fileName);
-    void fillPolygon(Polygon p, TFT_eSprite &map);
-    void getMapBlocks(BBox &bbox, MemCache &memCache);
-    void readVectorMap(ViewPort &viewPort, MemCache &memCache, TFT_eSprite &map, uint8_t zoom);
-    void getPosition(double lat, double lon);
 
-    // Common
-    static const uint16_t tileHeight = 768;                               // Tile 9x9 Height Size
-    static const uint16_t tileWidth = 768;                                // Tile 9x9 Width Size
-    static const uint16_t renderMapTileSize = 256;                        // Render map tile size
-    static const uint16_t scrollThreshold = renderMapTileSize / 2;        // Smooth scroll threshold
-    static const uint16_t vectorMapTileSize = tileHeight / 2;             // Vector map tile size
-    uint16_t mapTileSize;                                                 // Actual map tile size (render or vector map)
-    uint16_t wptPosX, wptPosY;                                            // Waypoint position on screen map
-    TFT_eSprite arrowSprite = TFT_eSprite(&tft);                          // Sprite for Navigation Arrow in map
-    TFT_eSprite mapTempSprite = TFT_eSprite(&tft);                        // Full map sprite (not showed)
-    TFT_eSprite mapSprite = TFT_eSprite(&tft);                            // Screen map sprite (showed)
-    double prevLat, prevLon;                                              // Previous Latitude and Longitude
-    double destLat, destLon;                                              // Waypoint destination latitude and longitude
-    uint8_t zoomLevel;                                                    // Zoom level for map display
-    bool isMapFound = false;                                              // Flag to indicate when map is found on SD
-    struct tileBounds                                                     // Map boundaries structure
+    struct ScreenCoord
     {
-      double lat_min; 
-      double lat_max; 
-      double lon_min; 
-      double lon_max; 
+        int16_t posX;
+        int16_t posY;
     };
-    tileBounds totalBounds;                                               // Map boundaries
-    struct ScreenCoord                                                    // Screen postion from GPS coordinates
+
+    struct LabelRect
     {
-      uint16_t posX;
-      uint16_t posY;
+        int16_t x;
+        int16_t y;
+        int16_t w;
+        int16_t h;
     };
-    ScreenCoord navArrowPosition;                                         // Navigation Arrow position on screen
+
+    static constexpr uint16_t mapTileSize = 256;
+    tileBounds totalBounds;
+    uint16_t wptPosX = 0xFFFF;
+    uint16_t wptPosY = 0xFFFF;
+    MapCanvas mapTempSprite = MapCanvas(mapCanvasParent());
+    MapCanvas mapSprite = MapCanvas(mapCanvasParent());
+    MapCanvas pngStagingSprite = MapCanvas(mapCanvasParent());
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    uint8_t* mapTempBufs[2] = { nullptr, nullptr };
+    volatile bool srmInFlight = false;
+#endif
+    uint8_t* fontData = nullptr;
+    uint32_t pngStagedHash = 0;
+    bool pngStagingValid = false;
+    float destLat = 0.0f;
+    float destLon = 0.0f;
+    bool hasWaypoint = false;
+    uint8_t zoomLevel = 0;
+    ScreenCoord navArrowPosition;
+
+    static uint16_t lon2posx(float f_lon, uint8_t zoom, uint16_t tileSize);
+    static uint16_t lat2posy(float f_lat, uint8_t zoom, uint16_t tileSize);
+    static uint32_t lon2tilex(float f_lon, uint8_t zoom);
+    static uint32_t lat2tiley(float f_lat, uint8_t zoom);
+    static float tilex2lon(uint32_t tileX, uint8_t zoom);
+    static float tiley2lat(uint32_t tileY, uint8_t zoom);
+
     tileBounds getTileBounds(uint32_t tileX, uint32_t tileY, uint8_t zoom);
-    bool isCoordInBounds(double lat, double lon, tileBounds bound);
-    ScreenCoord coord2ScreenPos(double lon, double lat, uint8_t zoomLevel, uint16_t tileSize);
-    void coords2map(double lat, double lon, tileBounds bound, uint16_t *pixelX, uint16_t *pixelY);
-    void showNoMap(TFT_eSprite &map);
-    void drawMapWidgets(MAP mapSet);
+    bool isCoordInBounds(float lat, float lon, tileBounds bound);
+    ScreenCoord coord2ScreenPos(float lon, float lat, uint8_t zoomLevel, uint16_t tileSize);
+    void coords2map(float lat, float lon, const tileBounds& bound, uint16_t *pixelX, uint16_t *pixelY);
+    void panMap(int8_t dx, int8_t dy);
+    void viewCenterLatLon(float& lat, float& lon) const;
+    void anchorOffsetAt(float lat, float lon);
+    uint16_t darkenRGB565(const uint16_t color, const float amount = 0.4f);
+    void fillPolygonGeneral(MapCanvas &map, const int *px, const int *py, const int numPoints, const uint16_t color, const int xOffset, const int yOffset, uint16_t ringCount = 1, const uint16_t* ringEnds = nullptr);
 
-  public:
-    uint16_t mapScrHeight;                                               // Screen map size height   
-    uint16_t mapScrWidth;                                                // Screen map size width
-    uint16_t mapScrFull;                                                 // Screen map size in full screen
-    bool redrawMap = true;                                               // Flag to indicate need redraw Map
-    bool isPosMoved = true;                                              // Flag when current position changes (vector map)
-    bool followGps = true;                                               // Flag to indicate if map follow GPS signal
-    MapTile oldMapTile;                                                  // Old Map tile coordinates and zoom
-    MapTile currentMapTile;                                              // Current Map tile coordinates and zoom
-    MapTile roundMapTile;                                                // Boundaries Map tiles
-    int8_t tileX = 0;                                                    // Map tile x counter
-    int8_t tileY = 0;                                                    // Map tile y counter
-    int16_t offsetX = 0;                                                 // Accumulative X scroll map offset
-    int16_t offsetY = 0;                                                 // Accumulative Y scroll map offset
-    bool scrollUpdated = false;                                          // Flag to indicate when map was scrolled and needs to update
-    int8_t lastTileX = 0;
-    int8_t lastTileY = 0;
+    float mapTilt;
+    float tiltCos;
+    float focalLength;
+    bool scrolling = false;
+    bool inertia = false;
+    bool use3DCache = false;
 
+    bool isNavActive() const;
+    void update3DCache();
+    void apply3DPerspective(uint16_t heading);
+    void preloadTiles(int8_t dirX, int8_t dirY);
+    void preloadVectorTiles(int8_t dirX, int8_t dirY, uint8_t stepCount = 1);
+    bool renderVectorViewport(float centerLat, float centerLon, uint8_t zoom, MapCanvas &map);
+    void renderVectorTile(uint32_t tileX, uint32_t tileY, uint8_t zoom, int16_t screenX, int16_t screenY, MapCanvas &map);
+
+public:
+    uint16_t tileWidth;
+    uint16_t tileHeight;
+    uint8_t tilesGrid;
+
+    void* mapBuffer;
+    uint16_t mapScrHeight;
+    uint16_t mapScrWidth;
+    volatile bool redrawMap = true;
+    volatile bool mapComposePending = false;
+    int32_t mapClimbShift = 0;
+    bool followGps = true;
+    float manualHeading = 0.0f;
+    bool isMapFound = false;
+    MapTile oldMapTile;
+    MapTile currentMapTile;
+    int16_t tileX = 0;
+    int16_t tileY = 0;
+    int16_t lastTileX = 0;
+    int16_t lastTileY = 0;
+    uint16_t lastRenderedHeading;
+    ScreenCoord lastRenderedArrowPos;
+    int16_t lastRenderedDisplayOffsetX;
+    int16_t lastRenderedDisplayOffsetY;
+    float lastRenderedManualHeading = 0.0f;
+    int16_t offsetX = 0;
+    int16_t offsetY = 0;
+    int16_t displayOffsetX = 0;
+    int16_t displayOffsetY = 0;
+    int16_t pendingDx = 0;
+    int16_t pendingDy = 0;
+    float velocityX = 0.0f;
+    float velocityY = 0.0f;
+    const float friction = 0.95f;
+    bool scrollUpdated = false;
+
+    EventGroupHandle_t mapEventGroup;
+    static const uint32_t MAP_EVENT_START = (1 << 0);
+    static const uint32_t MAP_EVENT_DONE  = (1 << 1);
+    static const uint32_t MAP_EVENT_ERROR = (1 << 2);
+    static const uint32_t MAP_EVENT_FREE  = (1 << 3);
 
     Maps();
-    MapTile getMapTile(double lon, double lat, uint8_t zoomLevel, int8_t offsetX, int8_t offsetY);
-    void initMap(uint16_t mapHeight, uint16_t mapWidth, uint16_t mapFull);
+    MapTile getMapTile(float lon, float lat, uint8_t zoomLevel, int8_t offsetX, int8_t offsetY);
+    void initMap(uint16_t mapWidth, uint16_t mapHeight);
     void deleteMapScrSprites();
     void createMapScrSprites();
-    void generateRenderMap(uint8_t zoom);
-    void generateVectorMap(uint8_t zoom);
+    void generateMap(uint8_t zoom);
+    void requestGenerate(uint8_t zoom);
+    void composeMap();
     void displayMap();
-    void setWaypoint(double wptLat, double wptLon);
+    void setWaypoint(float wptLat, float wptLon);
+    bool getHasWaypoint() const { return hasWaypoint; }
     void updateMap();
-    void panMap(int8_t dx, int8_t dy);
-    void centerOnGps(double lat, double lon);
+    void centerOnGps(float lat, float lon);
     void scrollMap(int16_t dx, int16_t dy);
-    void preloadTiles(int8_t dirX, int8_t dirY);
+    void commitScroll();
+    void setInertia(bool active) { inertia = active; }
+    void resetScrollState();
+
+private:
+    void initResources();
+    void loadMapFont();
+
+    struct FeatureRef
+    {
+        uint8_t* ptr;
+        NavGeomType geomType;
+        uint16_t payloadSize;
+        uint16_t coordCount;
+        int16_t tileOffsetX;
+        int16_t tileOffsetY;
+        uint16_t color;
+        uint8_t width;
+        bool casing;
+        uint8_t x1;
+        uint8_t y1;
+        uint8_t x2;
+        uint8_t y2;
+        uint8_t priority;
+        bool ppaFilled;
+    };
+
+    struct NavDataCache
+    {
+        uint8_t* data;
+        size_t size;
+        uint32_t tileHash;
+        uint32_t lastAccess;
+        bool isPinned;
+        uint8_t pinLeft;
+    };
+
+    struct NavFreeBuffer
+    {
+        uint8_t* data;
+        size_t capacity;
+    };
+
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    static const uint8_t NAV_DATA_CACHE_SIZE = 48;
+#else
+    static const uint8_t NAV_DATA_CACHE_SIZE = 12;
+#endif
+    std::vector<NavDataCache, PsramAllocator<NavDataCache>> vectorCache;
+    std::vector<NavFreeBuffer, PsramAllocator<NavFreeBuffer>> bufferFreeList;
+    uint32_t cacheCounter = 0;
+    uint32_t lastPrefetchHash = 0;
+
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    struct PrefetchRingKey
+    {
+        uint32_t zoom;
+        uint32_t tileX;
+        uint32_t tileY;
+        uint8_t dirSector;
+    };
+    bool prefetchRingValid = false;
+    PrefetchRingKey lastPrefetchRingKey = {0, 0, 0, 0};
+#endif
+
+    static const uint16_t MAX_POLYGON_POINTS = 8192;
+    static const uint32_t MAX_FEATURE_POOL_SIZE = 32768;
+    static const uint16_t MAX_PLACED_LABELS = 512;
+    static const uint16_t EDGE_POOL_RESERVE = 512;
+
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    ppa_client_handle_t ppaFillClient = nullptr;
+    ppa_client_handle_t ppaBlendClient = nullptr;
+    ppa_client_handle_t ppaSrmClient = nullptr;
+#endif
+
+    std::vector<int, PsramAllocator<int>> projBuf32X;
+    std::vector<int, PsramAllocator<int>> projBuf32Y;
+    std::vector<int16_t, PsramAllocator<int16_t>> decodedCoords;
+    std::vector<FeatureRef, PsramAllocator<FeatureRef>> featurePool;
+    std::vector<uint16_t, PsramAllocator<uint16_t>> layers[16];
+    std::vector<uint16_t, PsramAllocator<uint16_t>> layersCasing[16];
+    std::vector<uint16_t, PsramAllocator<uint16_t>> layersText[16];
+    std::vector<uint16_t, PsramAllocator<uint16_t>> ringEndsCache;
+    std::vector<LabelRect, PsramAllocator<LabelRect>> placedLabelsCache;
+
+    void renderVectorLine(const FeatureRef& ref, MapCanvas& map, bool isCasing = false);
+    void renderVectorPolygon(const FeatureRef& ref, MapCanvas& map);
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    uint32_t ppaFillPrio0Tiles();
+#endif
+    void renderVectorPoint(const FeatureRef& ref, MapCanvas& map);
+    void renderVectorText(const FeatureRef& ref, MapCanvas& map, std::vector<LabelRect, PsramAllocator<LabelRect>>& placedLabels);
+    void latLonToPixel(float lat, float lon, int16_t& px, int16_t& py);
+    bool trackViewBounds(tileBounds& bounds);
+    void drawTrack(MapCanvas& map);
+    void drawWaypoint(MapCanvas& map);
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(EXTRA_LARGE_SCREEN)
+    bool composeCropStaged(int16_t viewOffsetX, int16_t viewOffsetY);
+#endif
+
+public:
+    void redrawTrack();
+    bool isRendering() const { return pendingTilesNotEmpty; }
+    bool isScrollDeferred() const { return vectorDeferred; }
+    bool is3DActive() const { return use3DCache; }
+    TaskHandle_t renderTaskHandle() const { return mapRenderTaskHandle; }
+
+private:
+    enum TileType
+    {
+        TILE_NAV,
+        TILE_PNG
+    };
+
+    struct PendingTile
+    {
+        uint32_t x;
+        uint32_t y;
+        int16_t screenX;
+        int16_t screenY;
+        TileType type;
+    };
+
+    struct VectorStep
+    {
+        int8_t dirX;
+        int8_t dirY;
+        std::vector<PendingTile> tiles;
+    };
+
+    std::vector<PendingTile> pendingTiles;
+    std::vector<VectorStep> vectorSteps;
+    SemaphoreHandle_t mapMutex;
+    TaskHandle_t mapRenderTaskHandle;
+    volatile bool mapGeneratePending = false;
+    volatile uint8_t mapGenerateZoom = 0;
+    static void mapRenderTask(void* pvParameters);
+    void renderPngTile(uint32_t tileX, uint32_t tileY, uint8_t zoom, int16_t screenX, int16_t screenY, MapCanvas &map);
+    bool ensurePngStagingSprite();
+    void prefetchPngTile();
+    bool tryApplyStagedPng(uint32_t tileX, uint32_t tileY, uint8_t zoom, int16_t screenX, int16_t screenY, MapCanvas &map);
+    bool loadPngTileIntoSprite(int32_t tlX, int32_t tlY, int gx, int gy,
+                               uint32_t centerTileIdxX, uint32_t centerTileIdxY,
+                               uint8_t zoom, bool& centerFound);
+    void enqueueTileGrid(uint32_t centerTileIdxX, uint32_t centerTileIdxY, TileType type);
+    void queueVectorStep(uint32_t centerTileIdxX, uint32_t centerTileIdxY,
+                         int8_t dirX, int8_t dirY);
+    void scrollVectorSprite(int16_t shiftX, int16_t shiftY);
+    uint8_t* vectorCacheLookupOrLoad(uint32_t tileX, uint32_t tileY, uint8_t zoom, size_t& outDataSize);
+    bool tryLoadRowByRuns(uint32_t tileX, uint32_t tileY, uint8_t zoom);
+    uint8_t* acquireCacheBuffer(size_t neededSize);
+    void prefetchNextTile();
+    void decodeVectorFeatures(const uint8_t* data, size_t dataSize, int16_t screenX, int16_t screenY, uint8_t zoom);
+    static void drawThickLine(MapCanvas& map, int16_t x0, int16_t y0,
+                              int16_t x1, int16_t y1, uint8_t width, uint16_t color);
+
+    uint8_t vectorZoom;
+    bool vectorNeedsRender;
+    bool vectorDeferred = false;
+    bool vectorPending = false;
+    bool vectorCapped = false;
+    int8_t vectorDirX = 0;
+    int8_t vectorDirY = 0;
+    float mapTlX;
+    float mapTlY;
+    volatile bool pendingTilesNotEmpty = false;
+
+    struct Edge
+    {
+        int yMax;
+        int xVal;
+        int slope;
+        int nextInBucket;
+        int nextActive;
+    };
+
+    std::vector<int, InternalFirstAllocator<int>> edgeBuckets;
+    std::vector<Edge, InternalFirstAllocator<Edge>> edgePool;
 };
