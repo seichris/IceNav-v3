@@ -19,6 +19,9 @@ routes and settings are kept.
 - **New board, in testing**: Makerfabs MaTouch ESP32-S3 2.8" (MA028IPST), by @Slocan.
   ([#408](https://github.com/jgauchia/IceNav-v3/pull/408))
 - **New sensor**: DPS310, temperature and pressure, by @Slocan. ([#415](https://github.com/jgauchia/IceNav-v3/pull/415))
+- **SD card over SDMMC**: ESP32-S3 boards can use the SD card in 1-bit mode, with `-DSDMMC_1BIT`, by @Slocan.
+  ([#338](https://github.com/jgauchia/IceNav-v3/issues/338),
+  [details](https://github.com/jgauchia/IceNav-v3/blob/devel/README.md#sd-card-interface))
 
 ### Changed
 
