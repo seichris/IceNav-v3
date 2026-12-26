@@ -131,6 +131,24 @@ To do this, simply include the following Build Flags in the required env in plat
 > If you are using a TFT with SPI shared bus, for example with an SD card, you need to add the following buildflag:
 > ```-DSPI_SHARED```
 
+### SD Card Interface
+
+| Interface   | Boards                                          | Build Flags [^3]                                                 | Pins [^2]                               |
+|:------------|:------------------------------------------------|:-----------------------------------------------------------------|:----------------------------------------|
+| SPI         | All the ESP32-S3 boards except the MA028IPST    | None, or `-DSPI_SHARED` if the card shares the bus of the screen | `SD_CS`, `SD_MISO`, `SD_MOSI`, `SD_CLK` |
+| SDMMC 1-bit | MAKERFABS MA028IPST, or your own ESP32-S3 board | `-DSDMMC_1BIT`                                                   | `SD_CLK`, `SD_CMD`, `SD_D0`             |
+| SDMMC 4-bit | Only the two Waveshare ESP32-P4 boards          | None                                                             | Fixed, nothing to define                |
+
+To use 1-bit SDMMC on another ESP32-S3 board:
+
+1. Add `-DSDMMC_1BIT` to the build flags of your environment, and remove `-DSPI_SHARED` if it is there. They cannot be used together.
+2. Define `SD_CLK`, `SD_CMD` and `SD_D0` for your board in **hal.hpp**. On the card they are the same lines as CLK, MOSI and MISO in SPI. Any free GPIO works, but avoid 0, 45 and 46.
+3. Check that the CMD, D0 and D3 lines of the card have 10 kΩ pull-ups. D3 (CS in SPI) needs it even if it is not connected to the ESP32; without it, the card can start in SPI mode.
+
+> [!IMPORTANT]
+> `-DSDMMC_1BIT` is only for the ESP32-S3, and 4-bit SDMMC only works on the Waveshare ESP32-P4 boards.
+> The 1-bit mode is not faster than SPI: both use one data line at 20 MHz.
+
 ### Modules
 
 |             | Type          | Build Flags [^3]                   | 
