@@ -269,8 +269,8 @@ void initGpsTask()
  * @brief Command-line interface processing task
  *
  * @details Handles CLI operations including command parsing, execution, and response
- *          generation. Runs on core 1 with 11KB stack size. Peak usage measured
- *          at ~33KB with screenshot (scshot); 11KB provides 25% margin. The task
+ *          generation. Runs on core 1 with 11KB stack size. Peak usage measured with
+ *          scshot, klist, info and nmcli scan: 7644 bytes on the S3, 7296 on the P4. The task
  *          processes commands at 60ms intervals to maintain responsive user interaction.
  */
 #ifndef DISABLE_CLI
@@ -281,6 +281,7 @@ void cliTask(void *param)
     while (1)
     {
         wcli.loop();
+        initRemoteShell();
         vTaskDelay(60 / portTICK_PERIOD_MS);
     }
     vTaskDelete(NULL);

@@ -241,6 +241,9 @@ Once IceNav is installed, you can update it without a cable:
 
 1. Build the firmware with `pio run -e environment` and copy `.pio/build/environment/firmware.bin` to the root of the SD card.
 2. On the device, open **Settings → Device → Firmware Upgrade** and press **UPGRADE**. The device restarts when it finishes.
+   If the file is not valid, it shows an error and keeps the firmware it had.
+
+On the Waveshare ESP32-P4 4.3 the screen can flash blue during the upgrade. Do not turn the device off.
 
 This only replaces the firmware. If a version also changes the icons and assets, its entry in the [changelog](CHANGELOG.md) asks for `uploadfs`.
 

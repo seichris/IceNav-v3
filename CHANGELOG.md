@@ -50,6 +50,8 @@ routes and settings are kept.
 - **Vector maps in an old format**, made with a Tile-Generator earlier than 1.0.0, were read as if they were valid. They are now left
   blank and, if it is the map of the default zoom, a message at start-up says that it has to be generated again.
   ([Tile-Generator#21](https://github.com/jgauchia/Tile-Generator/issues/21))
+- **Firmware upgrade from the SD card**: if `firmware.bin` is not valid or cannot be read, the error stays on screen and the device
+  keeps running. It used to restart without showing it.
 - **GPX names** with characters such as `&`, or without a name, can be opened, edited and deleted.
 - **GPX tracks** written on a single line load all their points.
 - **Routes**: changing the routing profile uses its own route file without restarting, and two calculations no longer overlap.
@@ -98,6 +100,7 @@ routes and settings are kept.
 
 - The device can restart after stopping a track recording. Seen on the LILYGO T-Deck.
   ([#405](https://github.com/jgauchia/IceNav-v3/issues/405))
+- Waveshare ESP32-P4 4.3: the screen can flash blue while the firmware is upgraded from the SD card. Wait until it finishes.
 - This version is tested on the IceNav board and the Waveshare ESP32-P4 4.3. The other boards are only compiled, except
   `MAKERF_ESP32S3` and `ESP32S3_N16R8`, which have not been built with it.
 
